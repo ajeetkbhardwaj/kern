@@ -39,6 +39,7 @@ import {
   createWriteTool,
   safeResolveSync,
 } from "@kern/tools";
+import { createWebSearchTool } from "@kern/search";
 import type {
   ResolvedSubagentDef,
   SubagentRuntimeHost,
@@ -54,6 +55,7 @@ const READONLY_BUILTIN_NAMES = new Set([
   "git-diff",
   "git-log",
   "web-fetch",
+  "web-search",
 ]);
 
 const WRITE_BUILTIN_NAMES = new Set([
@@ -220,6 +222,7 @@ export async function runLocalSubagent(opts: RunLocalSubagentOptions): Promise<T
       "git-diff": () => createGitDiffTool(runCwd) as unknown as ToolDefinition,
       "git-log": () => createGitLogTool(runCwd) as unknown as ToolDefinition,
       "web-fetch": () => createWebFetchTool() as unknown as ToolDefinition,
+      "web-search": () => createWebSearchTool() as unknown as ToolDefinition,
       write: () => createWriteTool(runCwd) as unknown as ToolDefinition,
       edit: () => createEditTool(runCwd) as unknown as ToolDefinition,
       bash: () => createBashTool({ root: runCwd, backgroundManager: backgroundJobs }) as unknown as ToolDefinition,
@@ -233,7 +236,7 @@ export async function runLocalSubagent(opts: RunLocalSubagentOptions): Promise<T
           return READONLY_BUILTIN_NAMES.has(name) || (def.mode === "write" && WRITE_BUILTIN_NAMES.has(name));
         })
       : def.mode === "readonly"
-        ? [...READONLY_BUILTIN_NAMES].filter((n) => n !== "web-fetch")
+        ? [...READONLY_BUILTIN_NAMES].filter((n) => n !== "web-fetch" && n !== "web-search")
         : [...READONLY_BUILTIN_NAMES, ...WRITE_BUILTIN_NAMES];
 
     for (const toolName of allowedBuiltinNames) {

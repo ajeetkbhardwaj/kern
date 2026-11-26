@@ -1,4 +1,5 @@
 import { readFile, readdir, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Logger } from "@kern/protocol";
 import { nullLogger } from "@kern/protocol";
@@ -18,6 +19,8 @@ export interface ProjectContext {
 
 export interface ResourceLoaderOptions {
   logger?: Logger;
+  /** User-global skill directory override (defaults to `~/.kern/skills`). */
+  userSkillsDir?: string;
   /** Extra skill search roots beyond the defaults. */
   extraSkillDirs?: string[];
   /** File names treated as project instructions, closest-wins. */
@@ -25,7 +28,7 @@ export interface ResourceLoaderOptions {
 }
 
 const DEFAULT_INSTRUCTION_FILES = ["AGENTS.md"];
-const SKILL_DIR_NAMES = [".agents/skills", ".pi/skills"];
+const SKILL_DIR_NAMES = [".kern/skills", ".agents/skills", ".pi/skills"];
 
 /**
  * Discovers project instructions and skills. Runs once at session start
@@ -34,11 +37,13 @@ const SKILL_DIR_NAMES = [".agents/skills", ".pi/skills"];
  */
 export class ResourceLoader {
   private readonly logger: Logger;
+  private readonly userSkillsDir?: string;
   private readonly extraSkillDirs: string[];
   private readonly instructionFiles: string[];
 
   constructor(options: ResourceLoaderOptions = {}) {
     this.logger = options.logger ?? nullLogger;
+    this.userSkillsDir = options.userSkillsDir;
     this.extraSkillDirs = options.extraSkillDirs ?? [];
     this.instructionFiles = options.instructionFiles ?? DEFAULT_INSTRUCTION_FILES;
   }
@@ -83,17 +88,22 @@ export class ResourceLoader {
     for (const name of SKILL_DIR_NAMES) {
       roots.push(join(resolve(cwd), name));
     }
+    roots.push(this.userSkillsDir ?? join(homedir(), ".kern", "skills"));
     roots.push(...this.extraSkillDirs);
     const byName = new Map<string, SkillMeta>();
+    const visitedRoots = new Set<string>();
     for (const root of roots) {
+      const normalizedRoot = resolve(root);
+      if (visitedRoots.has(normalizedRoot)) continue;
+      visitedRoots.add(normalizedRoot);
       let entries: string[];
       try {
-        entries = await readdir(root);
+        entries = await readdir(normalizedRoot);
       } catch {
         continue;
       }
       for (const entry of entries.sort()) {
-        const skillFile = join(root, entry, "SKILL.md");
+        const skillFile = join(normalizedRoot, entry, "SKILL.md");
         try {
           const st = await stat(skillFile);
           if (!st.isFile()) continue;
@@ -120,15 +130,15 @@ export class ResourceLoader {
 
 /** Minimal frontmatter parser: only `key: value` lines between --- fences. */
 export function parseSkillFrontmatter(content: string, path: string): SkillMeta | null {
-  const match = content.match(/^---\n([\s\S]*?)\n---/);
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (!match) return null;
   const fields: Record<string, string> = {};
   let allowedTools: string[] | undefined;
-  for (const line of (match[1] ?? "").split("\n")) {
+  for (const line of (match[1] ?? "").split(/\r?\n/)) {
     const m = line.match(/^([A-Za-z_-]+)\s*:\s*(.*)$/);
     if (!m) continue;
     const key = m[1]!;
-    let value = (m[2] ?? "").trim().replace(/^["']|["']$/g, "");
+    const value = (m[2] ?? "").trim().replace(/^["']|["']$/g, "");
     fields[key] = value;
     if (key === "allowed-tools") {
       const inline = value.match(/^\[(.*)\]$/);
@@ -141,7 +151,7 @@ export function parseSkillFrontmatter(content: string, path: string): SkillMeta 
   const description = fields["description"];
   if (!name || !description) return null;
   const meta: SkillMeta = { name, description, path };
-  if (allowedTools) meta.allowedTools = allowedTools;
+  if (allowedTools !== undefined) meta.allowedTools = allowedTools;
   return meta;
 }
 
@@ -165,7 +175,7 @@ export function buildResourceSection(ctx: ProjectContext): string {
 
 /**
  * Expand a `/skill:<name> [prompt]` invocation against discovered project skills.
- * Returns null if the input is not a `/skill:...` invocation.
+ * Returns `{ matched: false }` if the input is not a `/skill:...` invocation.
  */
 export async function resolveSkillInvocation(
   input: string,
@@ -184,7 +194,7 @@ export async function resolveSkillInvocation(
       matched: true,
       error: available
         ? `Unknown skill "${targetName}". Available skills: ${available}`
-        : `Unknown skill "${targetName}" (no skills found in .agents/skills or .pi/skills).`,
+        : `Unknown skill "${targetName}" (no skills found in .kern/skills, .agents/skills, .pi/skills, or ~/.kern/skills).`,
     };
   }
   let body = "";

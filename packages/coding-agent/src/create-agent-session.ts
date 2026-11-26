@@ -1,4 +1,4 @@
-import { AgentRuntime, ContextBuilder, EventBus, Compactor, ResourceLoader, buildResourceSection } from "@kern/agent-core";
+import { AgentRuntime, ContextBuilder, EventBus, Compactor, ResourceLoader, buildResourceSection, resolveSkillInvocation } from "@kern/agent-core";
 import { SessionManager, SessionStore } from "@kern/session-store";
 import {
   BackgroundJobManager,
@@ -29,6 +29,7 @@ import {
   type PolicyConfig,
 } from "@kern/tools";
 import { createLogger, type AskUserRequest, type Logger, type ModelAdapter, type ModelInfo, type AgentEventListener, type ToolResult, type ThinkingLevel, type ToolDefinition, type CostSnapshot } from "@kern/protocol";
+import { createWebSearchTool } from "@kern/search";
 import { ConnectManager, type LoadMcpConfigsOptions } from "@kern/connects";
 import { SubagentManager, type LoadSubagentsOptions } from "@kern/subagents";
 import type { BudgetLimits, BudgetUsage, ContextUsage } from "@kern/agent-core";
@@ -83,7 +84,7 @@ export interface CreateAgentSessionOptions {
 }
 
 export interface AgentSession {
-  prompt(text: string, opts?: { signal?: AbortSignal }): Promise<void>;
+  prompt(text: string, opts?: { signal?: AbortSignal; allowedTools?: string[] }): Promise<void>;
   subscribe(listener: AgentEventListener): () => void;
   budgetUsage(): BudgetUsage;
   budgetLimits?(): BudgetLimits;
@@ -106,14 +107,15 @@ export interface AgentSession {
   allowToolForSession(toolName: string): boolean;
   toolNames(): string[];
   callToolAsUser(name: string, args: unknown, signal?: AbortSignal): Promise<ToolResult>;
+  abort?(): boolean;
   dispose(): void;
   isDisposed(): boolean;
   sessionName(): string | null;
   activeLeafId?(): string | null;
   setSessionName?(name: string): Promise<string | null>;
   deleteSession?(): Promise<boolean>;
-  steeredPrompt?(text: string, opts?: { signal?: AbortSignal }): Promise<void>;
-  followUp?(text: string, opts?: { signal?: AbortSignal }): Promise<void>;
+  steeredPrompt?(text: string, opts?: { signal?: AbortSignal; allowedTools?: string[] }): Promise<void>;
+  followUp?(text: string, opts?: { signal?: AbortSignal; allowedTools?: string[] }): Promise<void>;
   newSession?(): Promise<{ session: AgentSession; manager: SessionManager }>;
   switchSession?(file: string): Promise<{ session: AgentSession; manager: SessionManager }>;
   fork?(entryId?: string): Promise<{ session: AgentSession; manager: SessionManager }>;
@@ -227,6 +229,7 @@ async function buildSessionWithRuntime(
   tools.register(createFindTool(options.cwd));
   tools.register(createTodoTool(options.cwd));
   tools.register(createWebFetchTool());
+  tools.register(createWebSearchTool());
   tools.register(createAskUserTool());
 
   const ownsConnectManager = !options.connectManager;
@@ -262,7 +265,8 @@ async function buildSessionWithRuntime(
   const events = new EventBus(logger);
 
   const contextBuilder = new ContextBuilder({
-    baseSystemPrompt: "You are Kern, a minimal coding agent. Use tools when needed.",
+    baseSystemPrompt:
+      "You are Kern, a minimal coding agent. Use tools when needed. When answering with web-search or web-fetch, verify primary pages when snippets are incomplete, cite factual claims inline as [n], and end with a References section listing each cited [n] title and full URL.",
     toolRegistry: tools,
     logger,
   });
@@ -344,9 +348,40 @@ async function buildSessionWithRuntime(
       }
     }
   }
+  if (policyConfig.allowlistTools.length > 0) {
+    tools.setActiveTools(policyConfig.allowlistTools);
+  }
+
+  const prepareTurnInput = async (
+    text: string,
+    turnOpts?: { signal?: AbortSignal; allowedTools?: string[] },
+  ): Promise<{ text: string; opts: { signal?: AbortSignal; allowedTools?: string[] } }> => {
+    const trimmed = text.trim();
+    if (!trimmed.toLowerCase().startsWith("/skill:")) {
+      return { text, opts: turnOpts ?? {} };
+    }
+    const resolved = await resolveSkillInvocation(trimmed, options.cwd);
+    if (resolved.error) {
+      throw new Error(resolved.error);
+    }
+    if (resolved.matched && resolved.expandedPrompt) {
+      const allowedTools = turnOpts?.allowedTools ?? resolved.skill?.allowedTools;
+      return {
+        text: resolved.expandedPrompt,
+        opts: {
+          ...(turnOpts ?? {}),
+          ...(allowedTools !== undefined ? { allowedTools } : {}),
+        },
+      };
+    }
+    return { text, opts: turnOpts ?? {} };
+  };
 
   const session: AgentSession = {
-    prompt: (text, opts) => runtime.runUserTurn(text, opts ?? {}),
+    prompt: async (text, opts) => {
+      const prepared = await prepareTurnInput(text, opts);
+      return runtime.runUserTurn(prepared.text, prepared.opts);
+    },
     subscribe: (l) => events.subscribe(l),
     budgetUsage: () => runtime.budgetUsage(),
     budgetLimits: () => runtime.budgetLimits(),
@@ -368,6 +403,7 @@ async function buildSessionWithRuntime(
     allowToolForSession: (toolName) => runtime.allowToolForSession(toolName),
     toolNames: () => runtime.toolNames(),
     callToolAsUser: (name, args, signal) => runtime.callToolAsUser(name, args, signal),
+    abort: () => runtime.abort(),
     dispose: () => {
       if (ownsSubagentManager) void subagentManager.dispose();
       void backgroundJobs.dispose();
@@ -387,8 +423,14 @@ async function buildSessionWithRuntime(
       if (!manager.sessionFile) return false;
       return manager.deleteSession(manager.sessionFile);
     },
-    steeredPrompt: (text, opts) => runtime.runUserTurn(text, { ...(opts ?? {}), steer: true }),
-    followUp: (text, opts) => runtime.runUserTurn(text, { ...(opts ?? {}), followUp: true }),
+    steeredPrompt: async (text, opts) => {
+      const prepared = await prepareTurnInput(text, opts);
+      return runtime.runUserTurn(prepared.text, { ...prepared.opts, steer: true });
+    },
+    followUp: async (text, opts) => {
+      const prepared = await prepareTurnInput(text, opts);
+      return runtime.runUserTurn(prepared.text, { ...prepared.opts, followUp: true });
+    },
     newSession: async () => {
       const nextOptions = { ...options, resume: false };
       return createSessionRuntime(nextOptions);

@@ -435,4 +435,81 @@ describe("AgentRuntime v1.0 features", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("deterministically resolves [n] citations to ### References when omitted by model and avoids duplicating existing references", async () => {
+    const root = mkdtempSync(join(tmpdir(), "kern-citations-"));
+    try {
+      const store = new SessionStore({ storageRoot: join(root, "sessions") });
+      const manager = await SessionManager.create(store, root);
+      const events = new EventBus();
+      const streamedTexts: string[] = [];
+      events.subscribe((ev) => {
+        if (ev.type === "text_delta") streamedTexts.push(ev.delta);
+      });
+
+      const tools = new ToolRegistry({ workspaceRoot: root, policy: new AllowAllPolicy() });
+      tools.register({
+        name: "web-search",
+        description: "mock search",
+        inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+        sideEffect: "network",
+        annotations: { readOnlyHint: true, openWorldHint: true },
+        async execute() {
+          return {
+            content: [{ type: "text", text: "[1] Wikipedia\nURL: https://en.wikipedia.org/wiki/Cult_(2026_Telugu_film)" }],
+            isError: false,
+            details: {
+              results: [
+                { citationId: 1, title: "Cult (2026 Telugu film) - Wikipedia", url: "https://en.wikipedia.org/wiki/Cult_(2026_Telugu_film)" },
+                { citationId: 5, title: "#Cult (2026) - IMDb", url: "https://www.imdb.com/title/tt36915004" },
+                { citationId: 6, title: "Unrelated movie", url: "https://example.com/unrelated" },
+              ],
+            },
+          };
+        },
+      });
+
+      let turn = 0;
+      const model: ModelAdapter = {
+        info: { provider: "test", modelId: "test-1", contextWindow: 32000, maxOutputTokens: 2000 },
+        async *stream(): AsyncIterable<ModelStreamEvent> {
+          turn++;
+          if (turn === 1) {
+            yield { type: "tool_call_complete", call: { type: "tool_call", id: "ws_1", name: "web-search", arguments: { query: "#cult" } } };
+            yield { type: "finished", reason: "tool_use" };
+          } else if (turn === 2) {
+            yield { type: "text_delta", delta: "It is a Telugu thriller [1, 5] with no fabricated claim [99]." };
+            yield { type: "finished", reason: "stop" };
+          } else if (turn === 3) {
+            yield { type: "tool_call_complete", call: { type: "tool_call", id: "ws_2", name: "web-search", arguments: { query: "#cult" } } };
+            yield { type: "finished", reason: "tool_use" };
+          } else {
+            yield {
+              type: "text_delta",
+              delta: "Confirmed [1].\n\n### References\n- [1] Cult — https://en.wikipedia.org/wiki/Cult_(2026_Telugu_film)",
+            };
+            yield { type: "finished", reason: "stop" };
+          }
+        },
+      };
+
+      const contextBuilder = new ContextBuilder({ baseSystemPrompt: "test", toolRegistry: tools });
+      const runtime = new AgentRuntime({ model, tools, sessions: manager, contextBuilder, events, compactor: null });
+
+      await runtime.runUserTurn("search #cult");
+      const firstCombined = streamedTexts.join("");
+      expect(firstCombined).toContain("### References");
+      expect(firstCombined).toContain("- [1] Cult (2026 Telugu film) - Wikipedia — https://en.wikipedia.org/wiki/Cult_(2026_Telugu_film)");
+      expect(firstCombined).toContain("- [5] #Cult (2026) - IMDb — https://www.imdb.com/title/tt36915004");
+      expect(firstCombined).not.toContain("https://example.com/unrelated");
+      expect(firstCombined).toContain("Unverified citation tag(s): [99]");
+
+      streamedTexts.length = 0;
+      await runtime.runUserTurn("search again with refs");
+      const secondCombined = streamedTexts.join("");
+      expect(secondCombined.match(/### References/g)?.length).toBe(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

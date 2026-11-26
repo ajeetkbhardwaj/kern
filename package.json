@@ -8,15 +8,19 @@
   "engines": {
     "node": ">=20"
   },
+  "bin": {
+    "kern": "./packages/cli/dist/main.js"
+  },
   "scripts": {
-    "dev": "tsx server.ts",
-    "start": "tsx server.ts",
-    "build": "tsc -p tsconfig.json --noEmit",
+    "dev": "tsx --conditions=development server.ts",
+    "start": "node dist/server.js",
+    "build": "tsc -b tsconfig.build.json",
+    "build:clean": "tsc -b --clean tsconfig.build.json",
     "lint": "tsc -p tsconfig.json --noEmit",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "kern": "tsx packages/cli/src/main.ts"
+    "kern": "tsx --conditions=development packages/cli/src/main.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
@@ -25,7 +29,11 @@
     "vitest": "^3.0.0"
   },
   "dependencies": {
-    "@earendil-works/pi-tui": "1.1.0"
+    "@earendil-works/pi-tui": "1.1.0",
+    "@kern/coding-agent": "*",
+    "@kern/model": "*",
+    "@kern/protocol": "*",
+    "@kern/session-store": "*"
   },
   "workspaces": [
     "packages/*"

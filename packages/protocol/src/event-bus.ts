@@ -1,4 +1,5 @@
-import { type Logger, createLogger, type AgentEvent, type AgentEventListener, type Unsubscribe } from "@kern/protocol";
+import { type Logger, createLogger } from "./util.js";
+import { type AgentEvent, type AgentEventListener, type Unsubscribe } from "./core.js";
 
 export class AgentEventBus {
   private listeners = new Set<AgentEventListener>();

@@ -4,10 +4,15 @@
   "private": true,
   "type": "module",
   "description": "Append-only JSONL session persistence with a branch tree.",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
   },
-  "types": "./src/index.ts",
   "dependencies": {
     "@kern/protocol": "*"
   }

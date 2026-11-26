@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "./src",
+    "outDir": "./dist"
+  },
+  "include": ["src/**/*.ts"],
+  "references": [
+    { "path": "../protocol" },
+    { "path": "../model" },
+    { "path": "../session-store" },
+    { "path": "../connects" },
+    { "path": "../coding-agent" },
+    { "path": "../subagents" }
+  ]
+}

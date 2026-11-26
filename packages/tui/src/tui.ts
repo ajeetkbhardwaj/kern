@@ -207,20 +207,35 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
 
   void loadTuiState().then((data) => {
     if (exiting) return;
-    if (data.draftText) editor.setText(data.draftText);
-    if (data.recentPrompts) recentPrompts.push(...data.recentPrompts);
-    if (data.stash) stash = data.stash;
-    if (data.queue) queue.push(...data.queue);
-    if (data.lastUserPrompt) lastUserPrompt = data.lastUserPrompt;
+    if (data.recentPrompts?.length) {
+      recentPrompts.push(...data.recentPrompts.slice(-200));
+    }
+    if (data.stash && !stash) stash = data.stash;
+    if (data.lastUserPrompt && !lastUserPrompt) lastUserPrompt = data.lastUserPrompt;
+    let changed = false;
+    if (data.queue?.length && queue.length === 0) {
+      queue.push(...data.queue.slice(0, MAX_QUEUE));
+      renderQueue();
+      changed = true;
+    }
+    if (data.draftText && !editor.getText() && !options.initialPrompt?.trim() && !busy) {
+      editor.setText(data.draftText);
+      changed = true;
+    }
+    if (changed) tui.requestRender();
   });
 
   // Batched rendering: accumulate render requests at ~60fps.
   let renderBatched = false;
+  let renderTimer: ReturnType<typeof setTimeout> | null = null;
   const requestRender = () => {
+    if (exiting) return;
     if (!renderBatched) {
       renderBatched = true;
-      setTimeout(() => {
+      renderTimer = setTimeout(() => {
         renderBatched = false;
+        renderTimer = null;
+        if (exiting) return;
         tui.requestRender();
       }, 16);
     }
@@ -247,6 +262,7 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let toastToken = 0;
   const toast = (text: string) => {
+    if (exiting) return;
     const token = ++toastToken;
     toastLine.setText(theme.muted(`● ${text}`));
     tui.requestRender();
@@ -264,6 +280,7 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
   let activityDots = 0;
   let activityPulse: ReturnType<typeof setInterval> | null = null;
   const renderActivityLine = () => {
+    if (exiting) return;
     const label = activity || "ready";
     const frame = ACTIVITY_SPINNER[activityDots % ACTIVITY_SPINNER.length] ?? "⠦";
     const suffix = label === "ready" ? "" : "...";
@@ -271,6 +288,7 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
     tui.requestRender();
   };
   const setActivity = (label: string) => {
+    if (exiting) return;
     if (activity === label && activityPulse) return;
     activity = label;
     activityDots = 0;
@@ -285,6 +303,11 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
     renderActivityLine();
     if (activityPulse) clearInterval(activityPulse);
     activityPulse = setInterval(() => {
+      if (exiting) {
+        if (activityPulse) clearInterval(activityPulse);
+        activityPulse = null;
+        return;
+      }
       activityDots = (activityDots + 1) % ACTIVITY_SPINNER.length;
       renderActivityLine();
     }, 180);
@@ -1391,10 +1414,12 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
   // --- @mention expansion -----------------------------------------------------------
   const expandMentions = async (text: string): Promise<{ text: string; missing: string[] }> => {
     const missing: string[] = [];
+    const subagentNames = new Set((session.subagents?.listStatuses() ?? []).map((s) => s.name));
     const rawRefs = [...new Set([...text.matchAll(/(^|\s)@([^\s]+)/g)].map((m) => m[2] ?? ""))].filter(Boolean);
     const refs = rawRefs.map((r) => r.replace(/[.,:;!?)\]}>]+$/, "")).filter(Boolean);
     let out = text;
     for (const ref of refs) {
+      if (subagentNames.has(ref)) continue;
       const abs = resolve(cwd, ref);
       const relNorm = relative(cwd, abs).replace(/\\/g, "/");
       if (!relNorm || relNorm === ".." || relNorm.startsWith("../")) {
@@ -1447,7 +1472,10 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
         done = true;
         handle.hide();
         tui.setFocus(editor);
-        void Promise.resolve(run?.()).finally(() => resolve());
+        void Promise.resolve()
+          .then(() => run?.())
+          .catch((error) => err(`Action failed: ${error instanceof Error ? error.message : String(error)}`))
+          .finally(() => resolve());
       };
       list.onSelect = (item) => finish(() => onPick(item.value));
       list.onCancel = () => finish(null);
@@ -2244,7 +2272,10 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
           done = true;
           handle.hide();
           tui.setFocus(editor);
-          void Promise.resolve(run?.()).finally(() => resolve());
+          void Promise.resolve()
+            .then(() => run?.())
+            .catch((error) => err(`Session action failed: ${error instanceof Error ? error.message : String(error)}`))
+            .finally(() => resolve());
         };
         list.onSelect = (item) => finish(() => switchSessionTo(item.value));
         list.onCancel = () => finish(null);
@@ -2596,29 +2627,33 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
         { value: "remove", label: "Remove server", description: "disconnect and delete from mcp.json" },
       ]);
       if (!action) return;
-      if (action === "inspect") {
-        inspectMcpServer(target);
-      } else if (action === "reconnect") {
-        toast(`Reconnecting "${serverName}"…`);
-        const next = await mgr.reconnectServer(serverName);
-        updateSidebar();
-        printStatus();
-        inspectMcpServer(next);
-      } else if (action === "trust") {
-        const next = await mgr.trustServer(serverName);
-        updateSidebar();
-        printStatus();
-        inspectMcpServer(next);
-      } else if (action === "disable" || action === "enable") {
-        const next = await mgr.toggleServer(serverName, action === "disable");
-        updateSidebar();
-        printStatus();
-        ok(`${serverName}: ${next.state}`);
-      } else if (action === "remove") {
-        await mgr.removeServer(serverName);
-        updateSidebar();
-        printStatus();
-        ok(`Removed MCP server "${serverName}".`);
+      try {
+        if (action === "inspect") {
+          inspectMcpServer(target);
+        } else if (action === "reconnect") {
+          toast(`Reconnecting "${serverName}"…`);
+          const next = await mgr.reconnectServer(serverName);
+          updateSidebar();
+          printStatus();
+          inspectMcpServer(next);
+        } else if (action === "trust") {
+          const next = await mgr.trustServer(serverName);
+          updateSidebar();
+          printStatus();
+          inspectMcpServer(next);
+        } else if (action === "disable" || action === "enable") {
+          const next = await mgr.toggleServer(serverName, action === "disable");
+          updateSidebar();
+          printStatus();
+          ok(`${serverName}: ${next.state}`);
+        } else if (action === "remove") {
+          await mgr.removeServer(serverName);
+          updateSidebar();
+          printStatus();
+          ok(`Removed MCP server "${serverName}".`);
+        }
+      } catch (error) {
+        err(`MCP action failed for "${serverName}": ${error instanceof Error ? error.message : String(error)}`);
       }
     }
   };
@@ -2650,56 +2685,61 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
       toast("Wait for the current turn to settle before modifying MCP connectors.");
       return;
     }
-    if (sub === "reconnect" || sub === "reload") {
-      const targetName = tokens[1];
-      if (targetName) {
-        const next = await mgr.reconnectServer(targetName);
+    try {
+      if (sub === "reconnect" || sub === "reload") {
+        const targetName = tokens[1];
+        if (targetName) {
+          const next = await mgr.reconnectServer(targetName);
+          updateSidebar();
+          printStatus();
+          inspectMcpServer(next);
+        } else {
+          const res = await mgr.discoverAndConnect();
+          updateSidebar();
+          printStatus();
+          printMcpStatus(res.servers);
+        }
+        return;
+      }
+      if (sub === "trust") {
+        const targetName = tokens[1];
+        if (!targetName) {
+          err("Usage: /mcp trust <name>");
+          return;
+        }
+        const next = await mgr.trustServer(targetName);
         updateSidebar();
         printStatus();
         inspectMcpServer(next);
-      } else {
-        const res = await mgr.discoverAndConnect();
+        return;
+      }
+      if (sub === "remove" || sub === "rm") {
+        const targetName = tokens[1];
+        if (!targetName) {
+          err("Usage: /mcp remove <name>");
+          return;
+        }
+        const removed = await mgr.removeServer(targetName);
         updateSidebar();
         printStatus();
-        printMcpStatus(res.servers);
-      }
-      return;
-    }
-    if (sub === "trust") {
-      const targetName = tokens[1];
-      if (!targetName) {
-        err("Usage: /mcp trust <name>");
+        if (removed) ok(`Removed MCP server "${targetName}".`);
+        else info(`MCP server "${targetName}" was not configured.`);
         return;
       }
-      const next = await mgr.trustServer(targetName);
-      updateSidebar();
-      printStatus();
-      inspectMcpServer(next);
-      return;
-    }
-    if (sub === "remove" || sub === "rm") {
-      const targetName = tokens[1];
-      if (!targetName) {
-        err("Usage: /mcp remove <name>");
+      if (sub === "enable" || sub === "disable") {
+        const targetName = tokens[1];
+        if (!targetName) {
+          err(`Usage: /mcp ${sub} <name>`);
+          return;
+        }
+        const next = await mgr.toggleServer(targetName, sub === "disable");
+        updateSidebar();
+        printStatus();
+        ok(`${targetName}: ${next.state}`);
         return;
       }
-      const removed = await mgr.removeServer(targetName);
-      updateSidebar();
-      printStatus();
-      if (removed) ok(`Removed MCP server "${targetName}".`);
-      else info(`MCP server "${targetName}" was not configured.`);
-      return;
-    }
-    if (sub === "enable" || sub === "disable") {
-      const targetName = tokens[1];
-      if (!targetName) {
-        err(`Usage: /mcp ${sub} <name>`);
-        return;
-      }
-      const next = await mgr.toggleServer(targetName, sub === "disable");
-      updateSidebar();
-      printStatus();
-      ok(`${targetName}: ${next.state}`);
+    } catch (error) {
+      err(`MCP command failed: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
     if (sub === "inspect") {
@@ -3011,23 +3051,27 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
         { value: "remove", label: "Remove agent", description: "delete configuration file entry" },
       ]);
       if (!action) return;
-      if (action === "inspect") {
-        inspectSubagent(target);
-      } else if (action === "trust") {
-        const next = await mgr.trustSubagent(name);
-        updateSidebar();
-        printStatus();
-        inspectSubagent(next);
-      } else if (action === "enable" || action === "disable") {
-        const next = await mgr.toggleSubagent(name, action === "disable");
-        updateSidebar();
-        printStatus();
-        ok(`${name}: ${next.state}`);
-      } else if (action === "remove") {
-        await mgr.removeSubagent(name);
-        updateSidebar();
-        printStatus();
-        ok(`Removed subagent "${name}".`);
+      try {
+        if (action === "inspect") {
+          inspectSubagent(target);
+        } else if (action === "trust") {
+          const next = await mgr.trustSubagent(name);
+          updateSidebar();
+          printStatus();
+          inspectSubagent(next);
+        } else if (action === "enable" || action === "disable") {
+          const next = await mgr.toggleSubagent(name, action === "disable");
+          updateSidebar();
+          printStatus();
+          ok(`${name}: ${next.state}`);
+        } else if (action === "remove") {
+          await mgr.removeSubagent(name);
+          updateSidebar();
+          printStatus();
+          ok(`Removed subagent "${name}".`);
+        }
+      } catch (error) {
+        err(`Agent action failed for "${name}": ${error instanceof Error ? error.message : String(error)}`);
       }
     }
   };
@@ -3078,39 +3122,44 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
       toast("Wait for the current turn to settle before modifying team subagents.");
       return;
     }
-    if (sub === "reload") {
-      const res = await mgr.discover();
-      updateSidebar();
-      printStatus();
-      printAgentsStatus(res.agents);
-      return;
-    }
-    if (sub === "trust") {
-      const name = tokens[1];
-      if (!name) { err("Usage: /agents trust <name>"); return; }
-      const next = await mgr.trustSubagent(name);
-      updateSidebar();
-      printStatus();
-      inspectSubagent(next);
-      return;
-    }
-    if (sub === "enable" || sub === "disable") {
-      const name = tokens[1];
-      if (!name) { err(`Usage: /agents ${sub} <name>`); return; }
-      const next = await mgr.toggleSubagent(name, sub === "disable");
-      updateSidebar();
-      printStatus();
-      ok(`${name}: ${next.state}`);
-      return;
-    }
-    if (sub === "remove" || sub === "rm") {
-      const name = tokens[1];
-      if (!name) { err("Usage: /agents remove <name>"); return; }
-      const removed = await mgr.removeSubagent(name);
-      updateSidebar();
-      printStatus();
-      if (removed) ok(`Removed subagent "${name}".`);
-      else info(`Subagent "${name}" was not configured.`);
+    try {
+      if (sub === "reload") {
+        const res = await mgr.discover();
+        updateSidebar();
+        printStatus();
+        printAgentsStatus(res.agents);
+        return;
+      }
+      if (sub === "trust") {
+        const name = tokens[1];
+        if (!name) { err("Usage: /agents trust <name>"); return; }
+        const next = await mgr.trustSubagent(name);
+        updateSidebar();
+        printStatus();
+        inspectSubagent(next);
+        return;
+      }
+      if (sub === "enable" || sub === "disable") {
+        const name = tokens[1];
+        if (!name) { err(`Usage: /agents ${sub} <name>`); return; }
+        const next = await mgr.toggleSubagent(name, sub === "disable");
+        updateSidebar();
+        printStatus();
+        ok(`${name}: ${next.state}`);
+        return;
+      }
+      if (sub === "remove" || sub === "rm") {
+        const name = tokens[1];
+        if (!name) { err("Usage: /agents remove <name>"); return; }
+        const removed = await mgr.removeSubagent(name);
+        updateSidebar();
+        printStatus();
+        if (removed) ok(`Removed subagent "${name}".`);
+        else info(`Subagent "${name}" was not configured.`);
+        return;
+      }
+    } catch (error) {
+      err(`Agents command failed: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
     if (sub === "format" || sub === "guide") {
@@ -3339,7 +3388,7 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
   };
 
   // --- prompt submission ---------------------------------------------------------------------
-  const runTurn = (text: string, displayLabel?: string, displayText?: string) => {
+  const runTurn = (text: string, displayLabel?: string, displayText?: string, turnOpts?: { allowedTools?: string[] }) => {
     if (busy) return;
     busy = true;
     abort = new AbortController();
@@ -3352,7 +3401,10 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
     void (async () => {
       await beginTurnHistory(`turn ${turnNumber}`);
       try {
-        await session.prompt(text, { signal: abort!.signal });
+        await session.prompt(text, {
+          signal: abort!.signal,
+          ...(turnOpts?.allowedTools !== undefined ? { allowedTools: turnOpts.allowedTools } : {}),
+        });
       } catch (error: unknown) {
         if (error instanceof Error && (error.name === "AbortError" || /aborted|canceled|cancelled/i.test(error.message))) {
           info("Turn stopped.");
@@ -3461,15 +3513,24 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
     if (trimmed.toLowerCase().startsWith("/skill:")) {
       editor.addToHistory(trimmed);
       void (async () => {
-        const resolved = await resolveSkillInvocation(trimmed, cwd);
-        if (resolved.error) {
-          err(resolved.error);
-          return;
-        }
-        if (resolved.expandedPrompt && resolved.skill) {
-          recentPrompts.push(trimmed);
-          if (recentPrompts.length > 200) recentPrompts.splice(0, recentPrompts.length - 200);
-          runTurn(resolved.expandedPrompt, `you (skill:${resolved.skill.name})`, trimmed);
+        try {
+          const resolved = await resolveSkillInvocation(trimmed, cwd);
+          if (resolved.error) {
+            err(resolved.error);
+            return;
+          }
+          if (resolved.expandedPrompt && resolved.skill) {
+            recentPrompts.push(trimmed);
+            if (recentPrompts.length > 200) recentPrompts.splice(0, recentPrompts.length - 200);
+            runTurn(
+              resolved.expandedPrompt,
+              `you (skill:${resolved.skill.name})`,
+              trimmed,
+              resolved.skill.allowedTools !== undefined ? { allowedTools: resolved.skill.allowedTools } : undefined,
+            );
+          }
+        } catch (error) {
+          err(`Skill failed: ${error instanceof Error ? error.message : String(error)}`);
         }
       })();
       return;
@@ -3496,12 +3557,16 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
       return;
     }
     void (async () => {
-      const { text, missing } = await expandMentions(raw);
-      for (const m of missing) info(`@${m}: file not found — sent literally.`);
-      recentPrompts.push(raw);
-      if (recentPrompts.length > 200) recentPrompts.splice(0, recentPrompts.length - 200);
-      editor.addToHistory(raw);
-      runTurn(text, "you", raw);
+      try {
+        const { text, missing } = await expandMentions(raw);
+        for (const m of missing) info(`@${m}: file not found — sent literally.`);
+        recentPrompts.push(raw);
+        if (recentPrompts.length > 200) recentPrompts.splice(0, recentPrompts.length - 200);
+        editor.addToHistory(raw);
+        runTurn(text, "you", raw);
+      } catch (error) {
+        err(`Prompt failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
     })();
   };
 
@@ -3509,38 +3574,43 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
     if (authOverlayOpen) return;
     authOverlayOpen = true;
     void (async () => {
-      const pick = await pickOne("auth error — how to recover?", [
-        { value: "login", label: "Log in with /login", description: "run the provider login wizard" },
-        {
-          value: "retry",
-          label: "Retry turn",
-          description: lastUserPrompt ? "re-submit the last prompt" : "no prompt to retry yet",
-          disabled: !lastUserPrompt,
-        },
-        { value: "model", label: "Switch model (/model)", description: "pick another provider/model" },
-        { value: "dismiss", label: "Dismiss", description: "stay here (Esc)" },
-      ]);
-      authOverlayOpen = false;
-      if (pick === "login") await runCommand("/login");
-      else if (pick === "model") await runCommand("/model");
-      else if (pick === "retry") {
-        if (!lastUserPrompt) {
-          toast("Nothing to retry yet.");
-          return;
-        }
-        if (busy) {
-          if (queue.length >= MAX_QUEUE) toast(`Queue full (${MAX_QUEUE}) — retry dropped.`);
-          else {
-            queue.unshift(lastUserPrompt);
-            renderQueue();
-            toast("Retry queued — sends when the turn settles.");
+      try {
+        const pick = await pickOne("auth error — how to recover?", [
+          { value: "login", label: "Log in with /login", description: "run the provider login wizard" },
+          {
+            value: "retry",
+            label: "Retry turn",
+            description: lastUserPrompt ? "re-submit the last prompt" : "no prompt to retry yet",
+            disabled: !lastUserPrompt,
+          },
+          { value: "model", label: "Switch model (/model)", description: "pick another provider/model" },
+          { value: "dismiss", label: "Dismiss", description: "stay here (Esc)" },
+        ]);
+        if (pick === "login") await runCommand("/login");
+        else if (pick === "model") await runCommand("/model");
+        else if (pick === "retry") {
+          if (!lastUserPrompt) {
+            toast("Nothing to retry yet.");
+            return;
           }
-          return;
+          if (busy) {
+            if (queue.length >= MAX_QUEUE) toast(`Queue full (${MAX_QUEUE}) — retry dropped.`);
+            else {
+              queue.unshift(lastUserPrompt);
+              renderQueue();
+              toast("Retry queued — sends when the turn settles.");
+            }
+            return;
+          }
+          toast("Retrying last prompt…");
+          runTurn(lastUserPrompt);
+        } else {
+          toast("Auth error dismissed — /login, /model, or retry when ready.");
         }
-        toast("Retrying last prompt…");
-        runTurn(lastUserPrompt);
-      } else {
-        toast("Auth error dismissed — /login, /model, or retry when ready.");
+      } catch (error) {
+        err(`Auth recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        authOverlayOpen = false;
       }
     })();
   };
@@ -3551,10 +3621,12 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
     if (exiting) return;
     exiting = true;
     abort?.abort();
+    promptDialog?.cancel();
     denyPendingApprovals();
     if (activityPulse) clearInterval(activityPulse);
     if (toastTimer) clearTimeout(toastTimer);
     if (resizeTimer) clearTimeout(resizeTimer);
+    if (renderTimer) clearTimeout(renderTimer);
     if (process.stdout.isTTY) process.off("SIGWINCH", handleResize);
     options.approvalHook.current = null;
     if (options.askUserHook) options.askUserHook.current = null;
@@ -3562,7 +3634,7 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
     const draftText = editor.getText();
     tui.stop();
     process.stdout.write(theme.muted("bye.\n"));
-    void Promise.allSettled([
+    const shutdownWork = Promise.allSettled([
       saveTuiState({
         draftText,
         recentPrompts,
@@ -3572,7 +3644,9 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
       }),
       session.subagents?.dispose(),
       session.connects?.dispose(),
-    ]).finally(() => {
+    ]);
+    const timeoutGuard = new Promise<void>((r) => setTimeout(r, 1500));
+    void Promise.race([shutdownWork, timeoutGuard]).finally(() => {
       session.dispose();
       process.exit(0);
     });

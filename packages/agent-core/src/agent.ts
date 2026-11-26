@@ -28,6 +28,7 @@ import {
 } from "@kern/protocol";
 import { SessionManager } from "@kern/session-store";
 import { ToolRegistry, type HookExecutor } from "@kern/tools";
+import { CitationTracker, collectWebSourcesFromToolResult, verifyAndAppendReferences } from "./citations.js";
 
 export interface AgentRuntimeOptions {
   model: ModelAdapter;
@@ -54,6 +55,8 @@ export interface RunTurnOptions {
   steer?: boolean;
   /** Queue this prompt after the entire current run completes. */
   followUp?: boolean;
+  /** Optional turn-scoped tool allowlist (e.g. from a `/skill:<name>` `allowed-tools` header). */
+  allowedTools?: string[];
 }
 
 export class AgentRuntime {
@@ -171,6 +174,14 @@ export class AgentRuntime {
     this.logger.info("model_changed", { provider: adapter.info.provider, model: adapter.info.modelId });
   }
 
+  abort(): boolean {
+    this.steerQueue = [];
+    this.followUpQueue = [];
+    if (!this.busy || !this.activeAbortController) return false;
+    this.activeAbortController.abort();
+    return true;
+  }
+
   dispose(): void {
     this.disposed = true;
     this.steerQueue = [];
@@ -194,12 +205,29 @@ export class AgentRuntime {
       throw new Error("A turn is already running; pass { steer: true } or { followUp: true } to queue it.");
     }
     this.busy = true;
+    const hadAllowedTools = opts.allowedTools !== undefined;
+    const prevActiveTools = hadAllowedTools ? this.tools.getActiveTools() : null;
+    if (hadAllowedTools) {
+      const normalized = opts.allowedTools!.map((t) => t.trim()).filter(Boolean);
+      const allowedSet = new Set(normalized);
+      const scoped = prevActiveTools !== null
+        ? prevActiveTools.filter((name) => allowedSet.has(name))
+        : normalized;
+      this.tools.setActiveTools(scoped);
+    }
     this.events.emit({ type: "agent_start" });
     this.turn = 0;
     this.budgets.startRun();
-    this.activeAbortController = opts.signal ? null : new AbortController();
-    const signal = opts.signal ?? this.activeAbortController?.signal;
+    const turnAbortController = new AbortController();
+    this.activeAbortController = turnAbortController;
+    const onExternalAbort = () => turnAbortController.abort();
+    if (opts.signal) {
+      if (opts.signal.aborted) turnAbortController.abort();
+      else opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const signal = turnAbortController.signal;
     const callCounts = new Map<string, number>();
+    const citationTracker = new CitationTracker();
     let pendingQueuedFlush = false;
     let caughtError: unknown;
     const sessionId = this.sessions.sessionId ?? "unknown";
@@ -259,7 +287,7 @@ export class AgentRuntime {
 
         let streamed: { message: ChatMessage; usage: TokenCounts; cost: number };
         try {
-          streamed = await this.streamWithRecoveryAndFallback(ctx, buildRequest, signal);
+          streamed = await this.streamWithRecoveryAndFallback(ctx, buildRequest, signal, citationTracker);
         } catch (err) {
           if (
             classifyError(err) === "context_length" &&
@@ -271,7 +299,7 @@ export class AgentRuntime {
             if (!compacted) throw err;
             ctx = await this.contextBuilder.build(this.sessions);
             this.lastUsage = ctx.usage;
-            streamed = await this.streamWithRecoveryAndFallback(ctx, buildRequest, signal);
+            streamed = await this.streamWithRecoveryAndFallback(ctx, buildRequest, signal, citationTracker);
           } else {
             throw err;
           }
@@ -332,7 +360,7 @@ export class AgentRuntime {
             this.budgets.recordToolCall();
           }
           const toolMessages = await Promise.all(
-            toolCalls.map((call) => this.executeTool(call, signal, callCounts)),
+            toolCalls.map((call) => this.executeTool(call, signal, callCounts, citationTracker)),
           );
           this.throwIfAborted(signal);
           for (const toolMsg of toolMessages) {
@@ -342,7 +370,7 @@ export class AgentRuntime {
           for (const call of toolCalls) {
             this.throwIfAborted(signal);
             this.budgets.recordToolCall();
-            const toolMsg = await this.executeTool(call, signal, callCounts);
+            const toolMsg = await this.executeTool(call, signal, callCounts, citationTracker);
             this.throwIfAborted(signal);
             await this.sessions.appendToolResult(toolMsg);
           }
@@ -393,6 +421,10 @@ export class AgentRuntime {
       pendingQueuedFlush = true;
       caughtError = error;
     } finally {
+      opts.signal?.removeEventListener("abort", onExternalAbort);
+      if (hadAllowedTools) {
+        this.tools.setActiveTools(prevActiveTools);
+      }
       this.busy = false;
       this.activeAbortController = null;
     }
@@ -536,6 +568,7 @@ export class AgentRuntime {
     ctx: Awaited<ReturnType<ContextBuilder["build"]>>,
     buildRequest: (snap: typeof ctx) => Parameters<ModelAdapter["stream"]>[0],
     signal?: AbortSignal,
+    citationTracker?: CitationTracker,
   ): Promise<{ message: ChatMessage; usage: TokenCounts; cost: number }> {
     const candidates: ModelAdapter[] = [this.model];
     for (const fb of this.fallbackModels) {
@@ -561,7 +594,7 @@ export class AgentRuntime {
         });
       }
       try {
-        return await this.streamModel(buildRequest(ctx), signal);
+        return await this.streamModel(buildRequest(ctx), signal, citationTracker);
       } catch (err) {
         lastError = err;
         const kind = classifyError(err);
@@ -589,6 +622,7 @@ export class AgentRuntime {
   private async streamModel(
     request: Parameters<ModelAdapter["stream"]>[0],
     signal?: AbortSignal,
+    citationTracker?: CitationTracker,
   ): Promise<{ message: ChatMessage; usage: TokenCounts; cost: number }> {
     return withRetry(
       async (attempt) => {
@@ -630,6 +664,22 @@ export class AgentRuntime {
           const message = assembler.finalize(now());
           message.model = this.model.info.modelId;
           if (turnCost > 0) message.cost = turnCost;
+          if (getToolCalls(message).length === 0 && citationTracker && !citationTracker.isEmpty()) {
+            const fullText = message.content
+              .filter((b) => b.type === "text")
+              .map((b) => (b.type === "text" ? b.text : ""))
+              .join("");
+            const refAppendix = verifyAndAppendReferences(fullText, citationTracker);
+            if (refAppendix) {
+              this.events.emit({ type: "text_delta", delta: refAppendix });
+              const lastBlock = message.content[message.content.length - 1];
+              if (lastBlock && lastBlock.type === "text") {
+                lastBlock.text += refAppendix;
+              } else {
+                message.content.push({ type: "text", text: refAppendix });
+              }
+            }
+          }
           this.events.emit({ type: "message_end", message });
           return { message, usage: turnUsage, cost: turnCost };
         } catch (error) {
@@ -662,6 +712,7 @@ export class AgentRuntime {
     call: ToolCallBlock,
     signal?: AbortSignal,
     callCounts?: Map<string, number>,
+    citationTracker?: CitationTracker,
   ): Promise<ChatMessage> {
     this.events.emit({
       type: "tool_execution_start",
@@ -725,6 +776,9 @@ export class AgentRuntime {
       isError: result.isError,
       details: result.details,
     };
+    if (citationTracker) {
+      collectWebSourcesFromToolResult(call.name, block, citationTracker);
+    }
     this.events.emit({
       type: "tool_execution_end",
       toolCallId: call.id,

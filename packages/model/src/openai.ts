@@ -38,6 +38,7 @@ export interface OpenAIAdapterOptions {
   logger?: Logger;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  maxRetries?: number;
 }
 
 interface SSEChoice {
@@ -98,32 +99,53 @@ export function createOpenAIAdapter(options: OpenAIAdapterOptions): ModelAdapter
   return {
     info,
     async *stream(request: ModelRequest): AsyncIterable<ModelStreamEvent> {
-      const ctrl = new AbortController();
-      const onAbort = () => ctrl.abort();
-      if (request.signal?.aborted) ctrl.abort();
-      else request.signal?.addEventListener("abort", onAbort, { once: true });
-      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-      if (typeof timer.unref === "function") timer.unref();
+      const maxRetries = options.maxRetries ?? 0;
+      let attempt = 0;
 
-      try {
-        yield* doStream();
-      } finally {
-        clearTimeout(timer);
-        request.signal?.removeEventListener("abort", onAbort);
+      while (true) {
+        const ctrl = new AbortController();
+        const onAbort = () => ctrl.abort();
+        if (request.signal?.aborted) ctrl.abort();
+        else request.signal?.addEventListener("abort", onAbort, { once: true });
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
+
+        let caughtError: unknown = null;
+        try {
+          yield* doStream(ctrl.signal);
+          return;
+        } catch (error) {
+          caughtError = error;
+        } finally {
+          clearTimeout(timer);
+          request.signal?.removeEventListener("abort", onAbort);
+        }
+
+        const kernErr = caughtError instanceof KernError ? caughtError : toKernError(caughtError, undefined, options);
+        const isTransient = kernErr.kind !== undefined && (["rate_limit", "overloaded", "network", "timeout"] as string[]).includes(kernErr.kind) && attempt < maxRetries;
+        if (!isTransient || request.signal?.aborted) {
+          throw kernErr;
+        }
+        attempt += 1;
+        const delayMs = Math.round(Math.pow(2, attempt) * 400 + Math.random() * 250);
+        logger.warn("model_request_retry", { provider: options.provider, model: options.modelId, attempt, kind: kernErr.kind, delayMs });
+        await new Promise((r) => setTimeout(r, delayMs));
+        if (request.signal?.aborted) throw KernError.model("cancelled", "Model request aborted");
       }
 
-      async function* doStream(): AsyncIterable<ModelStreamEvent> {
+      async function* doStream(signal: AbortSignal): AsyncIterable<ModelStreamEvent> {
         const body = toOpenAIBody(request, options);
         let res: Response;
+        const authToken = options.apiKey?.trim().replace(/^bearer\s+/i, "");
         try {
           res = await fetchImpl(`${baseUrl}/chat/completions`, {
             method: "POST",
             headers: {
               "content-type": "application/json",
-              ...(options.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}),
+              ...(authToken ? { authorization: `Bearer ${authToken}` } : {}),
             },
             body: JSON.stringify(body),
-            signal: ctrl.signal,
+            signal,
           });
         } catch (error) {
           throw toKernError(error, undefined, options);
@@ -370,6 +392,33 @@ async function readErrorBody(res: Response): Promise<string> {
   }
 }
 
+function extractUpstreamDetail(message: string): string {
+  const withoutHttp = message.replace(/^HTTP\s+\d+:\s*/i, "").trim();
+  if (!withoutHttp) return "";
+  try {
+    const parsed = JSON.parse(withoutHttp) as {
+      detail?: unknown;
+      message?: unknown;
+      title?: unknown;
+      error?: { message?: unknown; detail?: unknown };
+    };
+    const candidate =
+      typeof parsed?.error?.message === "string"
+        ? parsed.error.message
+        : typeof parsed?.detail === "string"
+          ? parsed.detail
+          : typeof parsed?.message === "string"
+            ? parsed.message
+            : typeof parsed?.title === "string"
+              ? parsed.title
+              : "";
+    if (candidate.trim()) return candidate.trim().slice(0, 200);
+  } catch {
+    // non-JSON error body
+  }
+  return withoutHttp.slice(0, 200);
+}
+
 function toKernError(error: unknown, status: number | undefined, options: OpenAIAdapterOptions): KernError {
   if (error instanceof KernError) return error;
   if (error instanceof Error && error.name === "AbortError") {
@@ -377,7 +426,13 @@ function toKernError(error: unknown, status: number | undefined, options: OpenAI
   }
   const message = error instanceof Error ? error.message : String(error);
   if (status === 401 || status === 403) {
-    return KernError.model("auth", `Authentication failed for provider ${options.provider} (HTTP ${status})`, { status });
+    const detail = extractUpstreamDetail(message);
+    const suffix = detail ? `: ${detail}` : "";
+    return KernError.model(
+      "auth",
+      `Authentication failed for provider ${options.provider} (HTTP ${status})${suffix}. Check your API key or model/account permissions.`,
+      { status, ...(detail ? { detail } : {}) },
+    );
   }
   if (status === 429) {
     return KernError.model("rate_limit", `Rate limited by provider ${options.provider}`, { status });

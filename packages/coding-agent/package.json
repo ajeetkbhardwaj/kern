@@ -4,15 +4,21 @@
   "private": true,
   "type": "module",
   "description": "AgentSession facade + modes (print / json / rpc / interactive).",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
   },
-  "types": "./src/index.ts",
   "dependencies": {
     "@kern/protocol": "*",
     "@kern/model": "*",
     "@kern/session-store": "*",
     "@kern/tools": "*",
+    "@kern/search": "*",
     "@kern/connects": "*",
     "@kern/agent-core": "*",
     "@kern/subagents": "*"

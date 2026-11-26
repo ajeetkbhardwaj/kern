@@ -133,6 +133,10 @@ export class ToolRegistry {
     this.activeSet = names === null ? null : new Set(names.filter((n) => this.tools.has(n)));
   }
 
+  getActiveTools(): string[] | null {
+    return this.activeSet ? [...this.activeSet] : null;
+  }
+
   isToolActive(name: string): boolean {
     const tool = this.tools.get(name);
     if (!tool) return false;
@@ -172,6 +176,23 @@ export class ToolRegistry {
 
     const startedAt = Date.now();
     const origin = opts.origin ?? "model";
+
+    if (this.activeSet !== null && !this.activeSet.has(name)) {
+      const result = textResult(`Tool "${name}" is not allowed in the current active tool scope.`, true, {
+        code: "E_TOOL_DENIED",
+        details: { reason: "inactive_tool_scope", toolName: name, origin },
+      });
+      await this.logAudit({
+        toolName: name,
+        args,
+        origin,
+        sideEffect: tool.sideEffect,
+        policyDecision: { decision: "deny", reason: "Not in active tool scope" },
+        result,
+        startedAt,
+      });
+      return result;
+    }
 
     // Hook context for this execution
     const hookCtx: HookContext = {

@@ -118,8 +118,23 @@ export async function loadAuth(): Promise<Record<string, ProviderAuth>> {
   return parsed as Record<string, ProviderAuth>;
 }
 
+function normalizeLiteralApiKey(raw: string): string {
+  let cleaned = raw.trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (/^bearer\s+/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^bearer\s+/i, "").trim();
+  }
+  return cleaned;
+}
+
 /** Merge one key into ~/.kern/auth.json (dir 0700, file 0600). */
 export async function saveAuthKey(provider: string, apiKey: string): Promise<void> {
+  const normalizedKey = normalizeLiteralApiKey(apiKey);
   await mkdir(join(homedir(), ".kern"), { recursive: true, mode: 0o700 });
   let existing: Record<string, ProviderAuth> = {};
   try {
@@ -127,7 +142,7 @@ export async function saveAuthKey(provider: string, apiKey: string): Promise<voi
   } catch {
     existing = {};
   }
-  const next = { ...existing, [provider]: { ...(existing[provider] ?? {}), apiKey } };
+  const next = { ...existing, [provider]: { ...(existing[provider] ?? {}), apiKey: normalizedKey } };
   const path = authFilePath();
   await writeFile(path, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
   try {
@@ -266,11 +281,12 @@ export async function saveProviderToUserFile(
   const { apiKey: rawKey, ...rest } = cfg;
   const trimmed = rawKey?.trim() ?? "";
   const isReference = trimmed.startsWith("!") || trimmed.startsWith("$");
+  const normalizedLiteral = !isReference && trimmed !== "" ? normalizeLiteralApiKey(trimmed) : "";
   const storedCfg: ProviderConfig = { ...rest };
   let keyNote: string;
-  if (rawKey !== undefined && trimmed !== "" && !isReference) {
-    await saveAuthKey(name, trimmed);
-    keyNote = `key ${maskKey(trimmed)} (stored in auth.json)`;
+  if (rawKey !== undefined && normalizedLiteral !== "") {
+    await saveAuthKey(name, normalizedLiteral);
+    keyNote = `key ${maskKey(normalizedLiteral)} (stored in auth.json)`;
   } else if (rawKey !== undefined && isReference) {
     storedCfg.apiKey = rawKey;
     keyNote = `key ${maskKey(rawKey)}`;
@@ -363,7 +379,7 @@ export async function resolveApiKey(
   cfg: ProviderConfig,
   explicit?: string,
 ): Promise<string | undefined> {
-  if (explicit) return explicit;
+  if (explicit) return normalizeLiteralApiKey(explicit);
   if (!authCache) {
     try {
       authCache = await loadAuth();
@@ -372,7 +388,7 @@ export async function resolveApiKey(
     }
   }
   const stored = authCache[providerName]?.apiKey;
-  if (stored) return stored;
+  if (stored) return normalizeLiteralApiKey(stored);
   if (cfg.apiKey) {
     const raw = cfg.apiKey.trim();
     if (raw.startsWith("!")) {
@@ -388,12 +404,12 @@ export async function resolveApiKey(
     const interpolated = raw.replace(/\$([A-Za-z_][A-Za-z0-9_]*)|\$\{([^}]+)\}/g, (_, a: string, b: string) => {
       return process.env[a ?? b] ?? "";
     });
-    if (interpolated) return interpolated;
+    if (interpolated) return normalizeLiteralApiKey(interpolated);
   }
   const envName = cfg.apiKeyEnv ?? WELL_KNOWN[providerName]?.apiKeyEnv ?? "";
   if (envName) {
     const fromEnv = process.env[envName];
-    if (fromEnv) return fromEnv;
+    if (fromEnv) return normalizeLiteralApiKey(fromEnv);
   }
   if (isLoopback(cfg.baseUrl)) return undefined; // local servers ignore keys
   return undefined;

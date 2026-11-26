@@ -16,6 +16,16 @@ export const CONNECTOR_PRESETS: ConnectorPreset[] = [
     },
   },
   {
+    id: "exa",
+    name: "Exa Web Search",
+    description: "Semantic web & code documentation search via Exa remote MCP (OpenCode/Kilo style)",
+    transport: "http",
+    entry: {
+      type: "http",
+      url: "https://mcp.exa.ai/mcp?dynamicHighlights=true",
+    },
+  },
+  {
     id: "github",
     name: "GitHub",
     description: "Repositories, issues, PRs, code search, and actions",

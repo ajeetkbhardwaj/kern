@@ -4,10 +4,18 @@
   "private": true,
   "type": "module",
   "description": "Command-line entry point and argument parsing.",
-  "exports": {
-    ".": "./src/index.ts"
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "kern": "./dist/main.js"
   },
-  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
+  },
   "dependencies": {
     "@kern/protocol": "*",
     "@kern/coding-agent": "*",

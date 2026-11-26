@@ -4,10 +4,15 @@
   "private": true,
   "type": "module",
   "description": "External MCP and tool connector hub for Kern (stdio, Streamable HTTP, SSE, presets, live registry sync).",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
   },
-  "types": "./src/index.ts",
   "dependencies": {
     "@kern/protocol": "*"
   }

@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { createAgentSession, resolveSkillInvocation } from "@kern/coding-agent";
 import { CONNECTOR_PRESETS, ConnectManager, findConnectorPreset, type McpServerConfigEntry, type McpTransportType } from "@kern/connects";
 import {
@@ -1146,6 +1147,110 @@ async function runRpcMode(
   }
 
   const budgets = buildBudgets(flags);
+  const rpcRequestTimeoutMs = (() => {
+    const raw = Number(process.env["KERN_RPC_REQUEST_TIMEOUT_MS"] ?? 120_000);
+    return Number.isFinite(raw) && raw > 0 ? raw : 120_000;
+  })();
+
+  let serverReqSeq = 0;
+  let closed = false;
+  const pendingApprovals = new Map<string, { resolve: (decision: boolean | "session") => void; timer: ReturnType<typeof setTimeout> }>();
+  const pendingAskUsers = new Map<string, { resolve: (answer: string | null) => void; timer: ReturnType<typeof setTimeout> }>();
+
+  const parseApprovalDecision = (payload: unknown): boolean | "session" => {
+    if (payload === "session") return "session";
+    if (payload === true) return true;
+    if (payload === false || payload == null) return false;
+    if (typeof payload === "object") {
+      const rec = payload as Record<string, unknown>;
+      const val = rec.decision ?? rec.approved;
+      if (val === "session") return "session";
+      if (val === true) return true;
+    }
+    return false;
+  };
+
+  const parseAskUserAnswer = (payload: unknown): string | null => {
+    if (typeof payload === "string") return payload;
+    if (payload == null) return null;
+    if (typeof payload === "object") {
+      const rec = payload as Record<string, unknown>;
+      if (typeof rec.answer === "string") return rec.answer;
+      if (typeof rec.value === "string") return rec.value;
+    }
+    return null;
+  };
+
+  const resolvePendingApproval = (reqKey: string, decision: boolean | "session"): boolean => {
+    const entry = pendingApprovals.get(reqKey);
+    if (!entry) return false;
+    pendingApprovals.delete(reqKey);
+    clearTimeout(entry.timer);
+    entry.resolve(decision);
+    return true;
+  };
+
+  const resolvePendingAskUser = (reqKey: string, answer: string | null): boolean => {
+    const entry = pendingAskUsers.get(reqKey);
+    if (!entry) return false;
+    pendingAskUsers.delete(reqKey);
+    clearTimeout(entry.timer);
+    entry.resolve(answer);
+    return true;
+  };
+
+  const requestRpcApproval = (prompt: string, meta?: { toolName?: string; origin?: string }): Promise<boolean | "session"> => {
+    if (closed) return Promise.resolve(false);
+    const reqKey = `rpc_req_${++serverReqSeq}`;
+    return new Promise<boolean | "session">((resolve) => {
+      const timer = setTimeout(() => {
+        pendingApprovals.delete(reqKey);
+        resolve(false);
+      }, rpcRequestTimeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+      pendingApprovals.set(reqKey, { resolve, timer });
+      process.stdout.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: reqKey,
+          method: "approval_request",
+          params: {
+            requestId: reqKey,
+            prompt,
+            toolName: meta?.toolName ?? "tool",
+            origin: meta?.origin ?? "model",
+          },
+        }) + "\n",
+      );
+    });
+  };
+
+  const askRpcUser = (req: AskUserRequest): Promise<string | null> => {
+    if (closed) return Promise.resolve(null);
+    const reqKey = `rpc_req_${++serverReqSeq}`;
+    return new Promise<string | null>((resolve) => {
+      const timer = setTimeout(() => {
+        pendingAskUsers.delete(reqKey);
+        resolve(null);
+      }, rpcRequestTimeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+      pendingAskUsers.set(reqKey, { resolve, timer });
+      process.stdout.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: reqKey,
+          method: "ask_user_request",
+          params: {
+            requestId: reqKey,
+            question: req.question,
+            ...(req.options ? { options: req.options } : {}),
+            ...(req.allowCustom !== undefined ? { allowCustom: req.allowCustom } : {}),
+          },
+        }) + "\n",
+      );
+    });
+  };
+
   const sessionOptions = {
     cwd: flags.cwd,
     logger,
@@ -1158,6 +1263,8 @@ async function runRpcMode(
     policy: flags.readOnly ? { allowlistTools: READ_ONLY_TOOLS } : undefined,
     ...(Object.keys(budgets).length > 0 ? { budgets } : {}),
     ...(flags.safetyMode ? { safetyMode: flags.safetyMode } : {}),
+    requestApproval: requestRpcApproval,
+    askUser: askRpcUser,
     ...(adapter ? { model: adapter } : {}),
     ...(fallbackModels.length > 0 ? { fallbackModels } : {}),
   };
@@ -1169,7 +1276,6 @@ async function runRpcMode(
 
   const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: false });
   let requestId = 0;
-  let closed = false;
   let resolveDone: (() => void) | null = null;
   const donePromise = new Promise<void>((resolve) => {
     resolveDone = resolve;
@@ -1177,6 +1283,16 @@ async function runRpcMode(
   const shutdownRpc = async () => {
     if (closed) return;
     closed = true;
+    for (const [reqKey, entry] of pendingApprovals.entries()) {
+      clearTimeout(entry.timer);
+      entry.resolve(false);
+      pendingApprovals.delete(reqKey);
+    }
+    for (const [reqKey, entry] of pendingAskUsers.entries()) {
+      clearTimeout(entry.timer);
+      entry.resolve(null);
+      pendingAskUsers.delete(reqKey);
+    }
     await session.subagents?.dispose().catch(() => {});
     await session.connects?.dispose().catch(() => {});
     session.dispose();
@@ -1188,9 +1304,24 @@ async function runRpcMode(
 
   rl.on("line", async (line) => {
     if (!line.trim()) return;
-    let req: { id?: number; method?: string; params?: unknown } = {};
+    let req: { id?: string | number | null; method?: string; params?: unknown; result?: unknown; error?: unknown } = {};
     try {
       req = JSON.parse(line);
+      if (!req.method && req.id !== undefined && req.id !== null) {
+        const key = String(req.id);
+        if (pendingApprovals.has(key)) {
+          const decision = req.error ? false : parseApprovalDecision(req.result);
+          resolvePendingApproval(key, decision);
+          return;
+        }
+        if (pendingAskUsers.has(key)) {
+          const answer = req.error ? null : parseAskUserAnswer(req.result);
+          resolvePendingAskUser(key, answer);
+          return;
+        }
+        return;
+      }
+
       const id = req.id ?? ++requestId;
       const method = req.method;
       const params = (req.params ?? {}) as Record<string, unknown>;
@@ -1436,6 +1567,22 @@ async function runRpcMode(
           result = { ok: true, loggedOut, loggedInProviders: Object.keys(remaining) };
           break;
         }
+        case "approval_response": {
+          const reqKey = typeof params.requestId === "string" ? params.requestId : typeof params.id === "string" ? params.id : "";
+          if (!reqKey) throw new Error("requestId is required");
+          const decision = parseApprovalDecision(params.decision !== undefined ? params.decision : params.approved);
+          const resolved = resolvePendingApproval(reqKey, decision);
+          result = resolved ? { ok: true } : { ok: false, reason: "unknown_or_expired_request" };
+          break;
+        }
+        case "ask_user_response": {
+          const reqKey = typeof params.requestId === "string" ? params.requestId : typeof params.id === "string" ? params.id : "";
+          if (!reqKey) throw new Error("requestId is required");
+          const answer = parseAskUserAnswer(params.answer !== undefined ? params.answer : params.value);
+          const resolved = resolvePendingAskUser(reqKey, answer);
+          result = resolved ? { ok: true } : { ok: false, reason: "unknown_or_expired_request" };
+          break;
+        }
         case "close": {
           await shutdownRpc();
           result = { ok: true };
@@ -1463,7 +1610,19 @@ async function runRpcMode(
   await donePromise;
 }
 
+function installBrokenPipeHandlers(): void {
+  const onStreamError = (err: NodeJS.ErrnoException) => {
+    if (err?.code === "EPIPE") {
+      process.exit(0);
+    }
+    throw err;
+  };
+  process.stdout.on("error", onStreamError);
+  process.stderr.on("error", onStreamError);
+}
+
 export async function main() {
+  installBrokenPipeHandlers();
   const logger = createLogger(process.env["KERN_LOG"] === "debug" ? "debug" : "warn");
   if (process.argv[2] === "login") {
     await runLoginCli(process.argv.slice(3));
@@ -1594,13 +1753,17 @@ export async function main() {
   }
 
   let prompt = flags.prompt || "What is in README.md?";
-  if (prompt.trim().startsWith("/skill:")) {
+  let allowedTools: string[] | undefined;
+  if (prompt.trim().toLowerCase().startsWith("/skill:")) {
     const resolvedSkill = await resolveSkillInvocation(prompt, flags.cwd);
     if (resolvedSkill.matched) {
       if (resolvedSkill.error) {
         throw new Error(resolvedSkill.error);
       }
       if (resolvedSkill.expandedPrompt) prompt = resolvedSkill.expandedPrompt;
+      if (resolvedSkill.skill?.allowedTools !== undefined) {
+        allowedTools = resolvedSkill.skill.allowedTools;
+      }
     }
   }
   session.subscribe((ev) => {
@@ -1648,7 +1811,7 @@ export async function main() {
     }
   });
   try {
-    await session.prompt(prompt);
+    await session.prompt(prompt, allowedTools !== undefined ? { allowedTools } : undefined);
   } finally {
     await session.subagents?.dispose().catch(() => {});
     await session.connects?.dispose().catch(() => {});
@@ -1657,6 +1820,9 @@ export async function main() {
 }
 
 main().catch((err) => {
+  if ((err as NodeJS.ErrnoException | undefined)?.code === "EPIPE") {
+    process.exit(0);
+  }
   process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
   process.exit(1);
 });

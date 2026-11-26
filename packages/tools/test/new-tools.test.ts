@@ -339,6 +339,28 @@ describe("v1.0 tools, hooks, and search tools", () => {
       const redirectBlocked = await registry.callTool("web-fetch", { url: "https://93.184.216.34/redirect-local" });
       expect(redirectBlocked.isError).toBe(true);
       expect(redirectBlocked.content[0]?.text).toContain("Blocked IP");
+
+      const domainDenied = await registry.callTool("web-fetch", {
+        url: "https://93.184.216.34/docs",
+        blockedDomains: ["93.184.216.34"],
+      });
+      expect(domainDenied.isError).toBe(true);
+      expect(domainDenied.details?.code).toBe("E_TOOL_DENIED");
+
+      const mutuallyExclusive = await registry.callTool("web-fetch", {
+        url: "https://93.184.216.34/docs",
+        allowedDomains: ["example.com"],
+        blockedDomains: ["bad.com"],
+      });
+      expect(mutuallyExclusive.isError).toBe(true);
+      expect(mutuallyExclusive.details?.code).toBe("E_TOOL_INVALID_ARGS");
+
+      const mainReader = htmlToReadableText(
+        `<html><body><nav>Navigation Links</nav><main><h1>Core Guide</h1><p>${"Important SDK reference paragraph. ".repeat(6)}</p></main><footer>Footer Noise</footer></body></html>`,
+      );
+      expect(mainReader).toContain("Core Guide");
+      expect(mainReader).not.toContain("Navigation Links");
+      expect(mainReader).not.toContain("Footer Noise");
     } finally {
       globalThis.fetch = origFetch;
     }

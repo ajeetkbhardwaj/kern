@@ -4,10 +4,15 @@
   "private": true,
   "type": "module",
   "description": "Interactive terminal UI for Kern (regular scrollback mode).",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
   },
-  "types": "./src/index.ts",
   "dependencies": {
     "@earendil-works/pi-tui": "1.1.0",
     "@kern/coding-agent": "*",

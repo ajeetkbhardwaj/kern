@@ -698,7 +698,7 @@ describe("@kern/subagents", () => {
       expect(parsedYaml.name).toBe("triager");
       expect(parsedYaml.description).toBe("Triages failing tests using readonly inspection");
       expect(parsedYaml.mode).toBe("readonly");
-      expect(parsedYaml.tools).toEqual(["web-fetch", "read", "grep", "find"]);
+      expect(parsedYaml.tools).toEqual(["web-search", "web-fetch", "read", "grep", "find"]);
       expect(parsedYaml.maxTurns).toBe(7);
       expect(parsedYaml.instruction).toContain("Identify the root cause");
 
@@ -726,7 +726,7 @@ describe("@kern/subagents", () => {
 
       const triager = subagents.getStatus("triager");
       expect(triager?.state).toBe("ready");
-      expect(triager?.tools).toEqual(["web-fetch", "read", "grep", "find"]);
+      expect(triager?.tools).toEqual(["web-search", "web-fetch", "read", "grep", "find"]);
 
       const linter = subagents.getStatus("linter");
       expect(linter?.state).toBe("ready");

@@ -4,13 +4,19 @@
   "private": true,
   "type": "module",
   "description": "Opt-in orchestrator-specialist subagent and A2A team delegation for Kern.",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
   },
-  "types": "./src/index.ts",
   "dependencies": {
     "@kern/protocol": "*",
     "@kern/tools": "*",
+    "@kern/search": "*",
     "@kern/session-store": "*",
     "@kern/agent-core": "*",
     "@kern/model": "*",

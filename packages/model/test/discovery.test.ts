@@ -435,6 +435,39 @@ describe("openai adapter", () => {
     });
     expect(events).toContainEqual({ type: "finished", reason: "tool_use" });
   });
+
+  it("normalizes accidental Bearer prefix and preserves upstream 403 detail in auth errors", async () => {
+    let seenAuth = "";
+    const adapter = createOpenAIAdapter({
+      provider: "nvidia",
+      modelId: "nvidia/nemotron-3.5-lightning-30b-a3b",
+      baseUrl: "https://example.com/v1",
+      apiKey: "Bearer nvapi-secret-token",
+      contextWindow: 128000,
+      maxOutputTokens: 4000,
+      fetchImpl: (async (_url, init) => {
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        seenAuth = headers["authorization"] ?? "";
+        return new Response(
+          JSON.stringify({ status: 403, title: "Forbidden", detail: "Authorization failed" }),
+          { status: 403, headers: { "content-type": "application/problem+json" } },
+        );
+      }) as typeof fetch,
+    });
+
+    await expect(
+      (async () => {
+        for await (const _ of adapter.stream({ systemPrompt: "s", messages: [], tools: [] })) {
+          // drain
+        }
+      })(),
+    ).rejects.toMatchObject({
+      code: "E_MODEL_AUTH",
+      kind: "auth",
+      message: expect.stringMatching(/Authentication failed for provider nvidia \(HTTP 403\): Authorization failed/),
+    });
+    expect(seenAuth).toBe("Bearer nvapi-secret-token");
+  });
 });
 
 describe("fallback models", () => {

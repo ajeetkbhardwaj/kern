@@ -11,9 +11,9 @@ import {
   type McpServerConfigEntry,
   type SubagentConfigEntry,
   type SubagentFileFormat,
-} from "./packages/coding-agent/src/index.js";
-import type { SessionManager } from "./packages/session-store/src/index.js";
-import { createLogger, type AgentEvent, type ThinkingLevel } from "./packages/protocol/src/index.js";
+} from "@kern/coding-agent";
+import type { SessionManager } from "@kern/session-store";
+import { createLogger, KernError, type AgentEvent, type ThinkingLevel } from "@kern/protocol";
 import {
   PROVIDER_PRESETS,
   clearAuthKey,
@@ -29,7 +29,7 @@ import {
   saveProviderToUserFile,
   type ModelsFile,
   type ProviderConfig,
-} from "./packages/model/src/index.js";
+} from "@kern/model";
 
 function resolveListenPort(): number {
   const explicit = process.env["KERN_PORT"];
@@ -103,8 +103,30 @@ function requestWebApproval(
 
 let activeSession: AgentSession;
 let activeManager: SessionManager;
+let activePromptAbortController: AbortController | null = null;
 let unsubscribeSession: (() => void) | null = null;
 let cachedModelsFile: ModelsFile = {};
+
+function stopActiveRun(): boolean {
+  let stopped = false;
+  if (pendingApprovals.size > 0) {
+    stopped = true;
+    for (const [id, pending] of pendingApprovals.entries()) {
+      clearTimeout(pending.timer);
+      pendingApprovals.delete(id);
+      pending.resolve(false);
+      broadcast("approval_resolved", { id, decision: false, reason: "aborted" });
+    }
+  }
+  if (activePromptAbortController && !activePromptAbortController.signal.aborted) {
+    activePromptAbortController.abort();
+    stopped = true;
+  }
+  if (activeSession?.abort?.()) {
+    stopped = true;
+  }
+  return stopped;
+}
 
 function attachSessionEvents(session: AgentSession): void {
   if (unsubscribeSession) {
@@ -204,6 +226,43 @@ function sessionSnapshot() {
   };
 }
 
+class HttpRouteError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "HttpRouteError";
+  }
+}
+
+function statusForError(err: unknown): number {
+  if (err instanceof HttpRouteError) return err.status;
+  if (err instanceof KernError) {
+    switch (err.code) {
+      case "E_MODEL_RATE_LIMIT":
+        return 429;
+      case "E_MODEL_OVERLOADED":
+      case "E_MODEL_NETWORK":
+        return 502;
+      case "E_MODEL_TIMEOUT":
+        return 504;
+      case "E_MODEL_AUTH":
+      case "E_MODEL_REQUEST":
+      case "E_CONTEXT_OVERFLOW":
+      case "E_MODEL_MALFORMED":
+      case "E_TOOL_DENIED":
+      case "E_TOOL_INVALID_ARGS":
+      case "E_BUDGET_EXCEEDED":
+      case "E_CANCELLED":
+        return 422;
+      default:
+        return 400;
+    }
+  }
+  return 400;
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -211,13 +270,22 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > 1024 * 1024) {
-      throw new Error("Request body too large");
+      throw new HttpRouteError(413, "Request body too large");
     }
     chunks.push(buf);
   }
   const text = Buffer.concat(chunks).toString("utf8").trim();
   if (!text) return {};
-  return JSON.parse(text) as Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new HttpRouteError(400, "JSON request body must be an object");
+    }
+    return parsed as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof HttpRouteError) throw err;
+    throw new HttpRouteError(400, "Invalid JSON request body");
+  }
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -522,6 +590,8 @@ const INDEX_HTML = `<!doctype html>
       margin-bottom: 12px;
     }
     .form-row label { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+    .entry pre a { color: var(--accent); text-decoration: underline; word-break: break-all; }
+    .entry pre a:hover { opacity: 0.85; }
   </style>
 </head>
 <body>
@@ -560,6 +630,7 @@ const INDEX_HTML = `<!doctype html>
       <form class="composer" id="prompt-form">
         <textarea id="prompt-input" placeholder="Send a prompt, or run a command: /help, /tools, /tool git-status {}, /tool read {&quot;path&quot;:&quot;README.md&quot;}"></textarea>
         <button class="primary" type="submit" id="btn-send">Send</button>
+        <button class="danger" type="button" id="btn-stop" style="display:none;" title="Stop running agent (Esc)">Stop (Esc)</button>
       </form>
     </section>
 
@@ -837,14 +908,95 @@ const INDEX_HTML = `<!doctype html>
     const transcriptEl = document.getElementById("transcript");
     const promptForm = document.getElementById("prompt-form");
     const promptInput = document.getElementById("prompt-input");
+    const btnSend = document.getElementById("btn-send");
+    const btnStop = document.getElementById("btn-stop");
     const approvalBar = document.getElementById("approval-bar");
     const approvalText = document.getElementById("approval-text");
     const loginDialog = document.getElementById("login-dialog");
 
     let activeApprovalId = null;
+    let isAgentRunning = false;
+    let stopRequested = false;
+    let promptSawAgentError = false;
     let streamingEl = null;
     let streamingTextEl = null;
     let streamingReasonEl = null;
+
+    function setRunning(running) {
+      isAgentRunning = Boolean(running);
+      btnSend.style.display = isAgentRunning ? "none" : "";
+      btnStop.style.display = isAgentRunning ? "" : "none";
+      if (!isAgentRunning) {
+        stopRequested = false;
+        btnStop.disabled = false;
+        btnStop.textContent = "Stop (Esc)";
+      }
+      document.getElementById("st-busy").textContent = isAgentRunning ? "busy" : "idle";
+    }
+
+    async function stopRunningAgent() {
+      if (!isAgentRunning || stopRequested) return;
+      stopRequested = true;
+      btnStop.disabled = true;
+      btnStop.textContent = "Stopping…";
+      try {
+        await fetch("/api/stop", { method: "POST" });
+      } catch (err) {
+        stopRequested = false;
+        btnStop.disabled = false;
+        btnStop.textContent = "Stop (Esc)";
+        addEntry("error", "stop", "Failed to stop run: " + (err && err.message ? err.message : String(err)));
+      }
+    }
+
+    function renderLinkedText(target, text) {
+      target.textContent = "";
+      const str = String(text ?? "");
+      const linkRe = /\\[([^\\]\\n]+)\\]\\((https?:\\/\\/[^\\s]+)\\)|(https?:\\/\\/[^\\s<>\\]"']+)/gi;
+      let lastIdx = 0;
+      let m;
+      while ((m = linkRe.exec(str)) !== null) {
+        if (m.index > lastIdx) {
+          target.appendChild(document.createTextNode(str.slice(lastIdx, m.index)));
+        }
+        let label = m[1] || m[3] || "";
+        let rawUrl = m[2] || m[3] || "";
+        let trailing = "";
+        if (!m[2]) {
+          let cleanUrl = rawUrl.replace(/[.,;!?]+$/, "");
+          while (cleanUrl.endsWith(")")) {
+            const opens = (cleanUrl.match(/\\(/g) || []).length;
+            const closes = (cleanUrl.match(/\\)/g) || []).length;
+            if (closes > opens) cleanUrl = cleanUrl.slice(0, -1);
+            else break;
+          }
+          trailing = rawUrl.slice(cleanUrl.length);
+          rawUrl = cleanUrl;
+          label = cleanUrl;
+        } else if (rawUrl.endsWith(")")) {
+          const opens = (rawUrl.match(/\\(/g) || []).length;
+          const closes = (rawUrl.match(/\\)/g) || []).length;
+          if (closes > opens) {
+            rawUrl = rawUrl.slice(0, -1);
+          }
+        }
+        if (/^https?:\\/\\//i.test(rawUrl)) {
+          const a = document.createElement("a");
+          a.href = rawUrl;
+          a.textContent = label;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          target.appendChild(a);
+          if (trailing) target.appendChild(document.createTextNode(trailing));
+        } else {
+          target.appendChild(document.createTextNode(m[0]));
+        }
+        lastIdx = linkRe.lastIndex;
+      }
+      if (lastIdx < str.length) {
+        target.appendChild(document.createTextNode(str.slice(lastIdx)));
+      }
+    }
 
     function addEntry(kind, role, text) {
       const div = document.createElement("div");
@@ -853,7 +1005,11 @@ const INDEX_HTML = `<!doctype html>
       roleEl.className = "entry-role";
       roleEl.textContent = role;
       const pre = document.createElement("pre");
-      pre.textContent = text;
+      if (kind === "assistant" || kind === "tool") {
+        renderLinkedText(pre, text);
+      } else {
+        pre.textContent = text;
+      }
       div.appendChild(roleEl);
       div.appendChild(pre);
       transcriptEl.appendChild(div);
@@ -883,7 +1039,7 @@ const INDEX_HTML = `<!doctype html>
 
     function renderSnapshot(snap) {
       document.getElementById("st-id").textContent = snap.sessionId || "-";
-      document.getElementById("st-busy").textContent = snap.busy ? "busy" : "idle";
+      setRunning(Boolean(snap.busy));
       document.getElementById("session-badge").innerHTML =
         "session: <strong>" + (snap.sessionName || snap.sessionId || "-") + "</strong>";
       document.getElementById("model-badge").innerHTML =
@@ -1191,22 +1347,43 @@ const INDEX_HTML = `<!doctype html>
 
       addEntry("user", "user", trimmed);
       streamingEl = null;
-      const res = await fetch("/api/prompt", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text: trimmed }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: "Prompt failed" }));
-        addEntry("error", "error", err.error || "Prompt failed");
+      promptSawAgentError = false;
+      setRunning(true);
+      try {
+        const res = await fetch("/api/prompt", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text: trimmed }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ error: "Prompt failed" }));
+          if (!promptSawAgentError) {
+            addEntry("error", "error", err.error || "Prompt failed");
+          }
+        }
+      } finally {
+        setRunning(false);
+        await refreshSession();
       }
-      await refreshSession();
     }
+
+    btnStop.addEventListener("click", () => {
+      void stopRunningAgent();
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && isAgentRunning) {
+        const openDialog = document.querySelector("dialog[open]");
+        if (openDialog) return;
+        e.preventDefault();
+        void stopRunningAgent();
+      }
+    });
 
     promptForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const text = promptInput.value;
-      if (!text.trim()) return;
+      if (!text.trim() || isAgentRunning) return;
       promptInput.value = "";
       await runCommandOrPrompt(text);
     });
@@ -1344,6 +1521,20 @@ const INDEX_HTML = `<!doctype html>
           document.getElementById("cfg-baseurl").value = sel.dataset.baseUrl || "";
         }
       };
+      const activeProvider = data.active?.provider || "";
+      const activeModel = data.active?.modelId || "";
+      const providerEl = document.getElementById("cfg-provider");
+      const baseUrlEl = document.getElementById("cfg-baseurl");
+      const modelEl = document.getElementById("cfg-model");
+      const matchedPreset = (data.presets || []).find((p) => p.name === activeProvider);
+      if (activeProvider && activeProvider !== "echo" && (!providerEl.value.trim() || providerEl.value.trim() === activeProvider)) {
+        providerEl.value = activeProvider;
+        if (matchedPreset) {
+          presetSel.value = matchedPreset.name;
+          if (!baseUrlEl.value.trim()) baseUrlEl.value = matchedPreset.baseUrl;
+        }
+        if (activeModel && !modelEl.value.trim()) modelEl.value = activeModel;
+      }
       loginDialog.showModal();
     }
 
@@ -1622,6 +1813,9 @@ const INDEX_HTML = `<!doctype html>
     evtSource.addEventListener("agent_event", (e) => {
       const ev = JSON.parse(e.data);
       switch (ev.type) {
+        case "agent_start":
+          setRunning(true);
+          break;
         case "text_delta":
           ensureStreamingEntry();
           streamingTextEl.textContent += ev.delta;
@@ -1635,12 +1829,14 @@ const INDEX_HTML = `<!doctype html>
           break;
         case "message_end":
           if (ev.message?.role === "assistant") {
+            const txt = (ev.message.content || [])
+              .filter((b) => b.type === "text")
+              .map((b) => b.text)
+              .join("\\n");
             if (!streamingEl) {
-              const txt = (ev.message.content || [])
-                .filter((b) => b.type === "text")
-                .map((b) => b.text)
-                .join("\\n");
               if (txt) addEntry("assistant", "assistant", txt);
+            } else if (streamingTextEl) {
+              renderLinkedText(streamingTextEl, txt || streamingTextEl.textContent || "");
             }
             streamingEl = null;
           }
@@ -1682,12 +1878,24 @@ const INDEX_HTML = `<!doctype html>
         case "budget_exceeded":
           addEntry("error", "budget exceeded (" + ev.kind + ")", ev.message);
           break;
-        case "agent_error":
-          addEntry("error", "agent_error (" + ev.error.code + ")", ev.error.message);
+        case "agent_end":
+          if (ev.reason === "aborted") {
+            addEntry("system", "stopped", "Run stopped by user.");
+          }
           streamingEl = null;
           break;
+        case "agent_error": {
+          promptSawAgentError = true;
+          const extra = ev.error.code === "E_MODEL_AUTH"
+            ? "\\nTip: Click 'Connect Model' in the top bar to update your API key, check model/account permissions, or switch providers."
+            : "";
+          addEntry("error", "agent_error (" + ev.error.code + ")", ev.error.message + extra);
+          streamingEl = null;
+          break;
+        }
         case "agent_settled":
           streamingEl = null;
+          setRunning(false);
           refreshSession();
           break;
       }
@@ -1852,8 +2060,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const body = await readJsonBody(req);
     const name = typeof body.name === "string" ? body.name.trim() : "";
     if (!name) return sendJson(res, 400, { error: "name is required" });
-    const server = await activeSession.connects.reconnectServer(name);
-    return sendJson(res, 200, { ok: true, server, snapshot: sessionSnapshot() });
+    try {
+      const server = await activeSession.connects.reconnectServer(name);
+      return sendJson(res, 200, { ok: true, server, snapshot: sessionSnapshot() });
+    } catch (err) {
+      return sendJson(res, statusForError(err), { error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   if (method === "POST" && url.pathname === "/api/connects/toggle") {
@@ -1863,8 +2075,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const body = await readJsonBody(req);
     const name = typeof body.name === "string" ? body.name.trim() : "";
     if (!name) return sendJson(res, 400, { error: "name is required" });
-    const server = await activeSession.connects.toggleServer(name, Boolean(body.disabled));
-    return sendJson(res, 200, { ok: true, server, snapshot: sessionSnapshot() });
+    try {
+      const server = await activeSession.connects.toggleServer(name, Boolean(body.disabled));
+      return sendJson(res, 200, { ok: true, server, snapshot: sessionSnapshot() });
+    } catch (err) {
+      return sendJson(res, statusForError(err), { error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   if (method === "POST" && url.pathname === "/api/connects/trust") {
@@ -1874,8 +2090,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const body = await readJsonBody(req);
     const name = typeof body.name === "string" ? body.name.trim() : "";
     if (!name) return sendJson(res, 400, { error: "name is required" });
-    const server = await activeSession.connects.trustServer(name);
-    return sendJson(res, 200, { ok: true, server, snapshot: sessionSnapshot() });
+    try {
+      const server = await activeSession.connects.trustServer(name);
+      return sendJson(res, 200, { ok: true, server, snapshot: sessionSnapshot() });
+    } catch (err) {
+      return sendJson(res, statusForError(err), { error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   if (method === "DELETE" && url.pathname === "/api/connects") {
@@ -1884,8 +2104,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     const name = url.searchParams.get("name")?.trim() ?? "";
     if (!name) return sendJson(res, 400, { error: "name query parameter is required" });
-    const removed = await activeSession.connects.removeServer(name);
-    return sendJson(res, 200, { ok: true, removed, snapshot: sessionSnapshot() });
+    try {
+      const removed = await activeSession.connects.removeServer(name);
+      return sendJson(res, 200, { ok: true, removed, snapshot: sessionSnapshot() });
+    } catch (err) {
+      return sendJson(res, statusForError(err), { error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   if (method === "GET" && url.pathname === "/api/agents") {
@@ -1998,8 +2222,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const body = await readJsonBody(req);
     const name = typeof body.name === "string" ? body.name.trim() : "";
     if (!name) return sendJson(res, 400, { error: "name is required" });
-    const agent = await activeSession.subagents.toggleSubagent(name, Boolean(body.disabled));
-    return sendJson(res, 200, { ok: true, agent, snapshot: sessionSnapshot() });
+    try {
+      const agent = await activeSession.subagents.toggleSubagent(name, Boolean(body.disabled));
+      return sendJson(res, 200, { ok: true, agent, snapshot: sessionSnapshot() });
+    } catch (err) {
+      return sendJson(res, statusForError(err), { error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   if (method === "POST" && url.pathname === "/api/agents/trust") {
@@ -2007,16 +2235,24 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const body = await readJsonBody(req);
     const name = typeof body.name === "string" ? body.name.trim() : "";
     if (!name) return sendJson(res, 400, { error: "name is required" });
-    const agent = await activeSession.subagents.trustSubagent(name);
-    return sendJson(res, 200, { ok: true, agent, snapshot: sessionSnapshot() });
+    try {
+      const agent = await activeSession.subagents.trustSubagent(name);
+      return sendJson(res, 200, { ok: true, agent, snapshot: sessionSnapshot() });
+    } catch (err) {
+      return sendJson(res, statusForError(err), { error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   if (method === "DELETE" && url.pathname === "/api/agents") {
     if (!activeSession.subagents) return sendJson(res, 501, { error: "Subagent manager unavailable" });
     const name = url.searchParams.get("name")?.trim() ?? "";
     if (!name) return sendJson(res, 400, { error: "name query parameter is required" });
-    const removed = await activeSession.subagents.removeSubagent(name);
-    return sendJson(res, 200, { ok: true, removed, snapshot: sessionSnapshot() });
+    try {
+      const removed = await activeSession.subagents.removeSubagent(name);
+      return sendJson(res, 200, { ok: true, removed, snapshot: sessionSnapshot() });
+    } catch (err) {
+      return sendJson(res, statusForError(err), { error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   if (method === "GET" && url.pathname === "/api/auth") {
@@ -2039,40 +2275,46 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     if (!provider || !baseUrl || !modelId) {
       return sendJson(res, 400, { error: "provider, baseUrl, and modelId are required" });
     }
-    if (body.save !== false) {
-      if (apiKey && !apiKey.startsWith("$") && !apiKey.startsWith("!")) {
-        await saveAuthKey(provider, apiKey);
-      }
-      const preset = PROVIDER_PRESETS.find((p) => p.name === provider);
-      const envMatch = apiKey?.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
-      const apiKeyEnvOut = envMatch?.[1] ?? preset?.apiKeyEnv;
-      const cfg: ProviderConfig = {
-        baseUrl,
-        ...(apiKey ? { apiKey } : {}),
-        ...(apiKeyEnvOut ? { apiKeyEnv: apiKeyEnvOut } : {}),
-        models: [{ id: modelId }],
-      };
-      await saveProviderToUserFile(provider, cfg, { makeDefault: Boolean(body.makeDefault) });
-      cachedModelsFile = await loadModelsFile(WORKSPACE_CWD).catch(() => cachedModelsFile);
-    }
-    const adapter = cachedModelsFile.providers?.[provider]
-      ? await createAdapterFor(cachedModelsFile, provider, modelId, { baseUrl, apiKey }, logger)
-      : createOpenAIAdapter({
-          provider,
-          modelId,
+    try {
+      if (body.save !== false) {
+        if (apiKey && !apiKey.startsWith("$") && !apiKey.startsWith("!")) {
+          await saveAuthKey(provider, apiKey);
+        }
+        const preset = PROVIDER_PRESETS.find((p) => p.name === provider);
+        const envMatch = apiKey?.match(/^\$([A-Za-z_][A-Za-z0-9_]*)$/);
+        const apiKeyEnvOut = envMatch?.[1] ?? preset?.apiKeyEnv;
+        const cfg: ProviderConfig = {
           baseUrl,
-          apiKey,
-          contextWindow: 128_000,
-          maxOutputTokens: 4_000,
-          logger,
-        });
-    await activeSession.setModel(adapter);
-    const auth = await loadAuth();
-    return sendJson(res, 200, {
-      ok: true,
-      model: activeSession.modelInfo(),
-      loggedInProviders: Object.keys(auth),
-    });
+          ...(apiKey ? { apiKey } : {}),
+          ...(apiKeyEnvOut ? { apiKeyEnv: apiKeyEnvOut } : {}),
+          models: [{ id: modelId }],
+        };
+        await saveProviderToUserFile(provider, cfg, { makeDefault: Boolean(body.makeDefault) });
+        cachedModelsFile = await loadModelsFile(WORKSPACE_CWD).catch(() => cachedModelsFile);
+      }
+      const adapter = cachedModelsFile.providers?.[provider]
+        ? await createAdapterFor(cachedModelsFile, provider, modelId, { baseUrl, apiKey }, logger)
+        : createOpenAIAdapter({
+            provider,
+            modelId,
+            baseUrl,
+            apiKey,
+            contextWindow: 128_000,
+            maxOutputTokens: 4_000,
+            logger,
+          });
+      await activeSession.setModel(adapter);
+      const auth = await loadAuth();
+      return sendJson(res, 200, {
+        ok: true,
+        model: activeSession.modelInfo(),
+        loggedInProviders: Object.keys(auth),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.warn("login_failed", { provider, message: msg });
+      return sendJson(res, statusForError(err), { error: msg });
+    }
   }
 
   if (method === "POST" && url.pathname === "/api/logout") {
@@ -2108,16 +2350,48 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     if (activeSession.isBusy()) {
       return sendJson(res, 409, { error: "Session is busy" });
     }
-    await activeSession.prompt(text);
-    return sendJson(res, 200, { ok: true, snapshot: sessionSnapshot() });
+    const ctrl = new AbortController();
+    activePromptAbortController = ctrl;
+    try {
+      await activeSession.prompt(text, { signal: ctrl.signal });
+      return sendJson(res, 200, { ok: true, aborted: ctrl.signal.aborted, snapshot: sessionSnapshot() });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const code = err instanceof KernError ? err.code : undefined;
+      logger.warn("prompt_failed", {
+        code,
+        aborted: ctrl.signal.aborted,
+        message: msg,
+      });
+      return sendJson(res, statusForError(err), {
+        ok: false,
+        error: msg,
+        ...(code ? { code } : {}),
+        aborted: ctrl.signal.aborted,
+        snapshot: sessionSnapshot(),
+      });
+    } finally {
+      if (activePromptAbortController === ctrl) {
+        activePromptAbortController = null;
+      }
+    }
+  }
+
+  if (method === "POST" && (url.pathname === "/api/stop" || url.pathname === "/api/abort")) {
+    const stopped = stopActiveRun();
+    return sendJson(res, 200, { ok: true, stopped, snapshot: sessionSnapshot() });
   }
 
   if (method === "POST" && url.pathname === "/api/tool") {
     const body = await readJsonBody(req);
     const name = typeof body.name === "string" ? body.name : "";
     if (!name) return sendJson(res, 400, { error: "Tool name is required" });
-    const result = await activeSession.callToolAsUser(name, body.args ?? {});
-    return sendJson(res, 200, { ok: true, result });
+    try {
+      const result = await activeSession.callToolAsUser(name, body.args ?? {});
+      return sendJson(res, 200, { ok: true, result });
+    } catch (err) {
+      return sendJson(res, statusForError(err), { error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   if (method === "POST" && url.pathname === "/api/approval") {
@@ -2139,6 +2413,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     if (!activeSession.newSession) {
       return sendJson(res, 501, { error: "newSession unavailable" });
     }
+    stopActiveRun();
     const created = await activeSession.newSession();
     await activeSession.subagents?.dispose().catch(() => {});
     await activeSession.connects?.dispose().catch(() => {});
@@ -2152,33 +2427,46 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   if (method === "POST" && url.pathname === "/api/session/compact") {
     const body = await readJsonBody(req);
     const instructions = typeof body.instructions === "string" ? body.instructions : undefined;
-    const result = await activeSession.compact(instructions);
-    return sendJson(res, 200, { ok: true, result });
+    try {
+      const result = await activeSession.compact(instructions);
+      return sendJson(res, 200, { ok: true, result });
+    } catch (err) {
+      return sendJson(res, statusForError(err), { error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   if (method === "POST" && url.pathname === "/api/session/mode") {
     const body = await readJsonBody(req);
-    if (
-      body.safetyMode === "strict" ||
-      body.safetyMode === "balanced" ||
-      body.safetyMode === "restricted" ||
-      body.safetyMode === "autonomous"
-    ) {
+    if (body.safetyMode !== undefined) {
+      if (
+        body.safetyMode !== "strict" &&
+        body.safetyMode !== "balanced" &&
+        body.safetyMode !== "restricted" &&
+        body.safetyMode !== "autonomous"
+      ) {
+        return sendJson(res, 400, { error: "Invalid safetyMode (expected strict|balanced|restricted|autonomous)" });
+      }
       activeSession.setSafetyMode(body.safetyMode);
     }
-    if (
-      body.approvalMode === "ask" ||
-      body.approvalMode === "never" ||
-      body.approvalMode === "auto-allowlist"
-    ) {
+    if (body.approvalMode !== undefined) {
+      if (
+        body.approvalMode !== "ask" &&
+        body.approvalMode !== "never" &&
+        body.approvalMode !== "auto-allowlist"
+      ) {
+        return sendJson(res, 400, { error: "Invalid approvalMode (expected ask|never|auto-allowlist)" });
+      }
       activeSession.setApprovalMode(body.approvalMode);
     }
-    if (
-      body.thinkingLevel === "off" ||
-      body.thinkingLevel === "low" ||
-      body.thinkingLevel === "medium" ||
-      body.thinkingLevel === "high"
-    ) {
+    if (body.thinkingLevel !== undefined) {
+      if (
+        body.thinkingLevel !== "off" &&
+        body.thinkingLevel !== "low" &&
+        body.thinkingLevel !== "medium" &&
+        body.thinkingLevel !== "high"
+      ) {
+        return sendJson(res, 400, { error: "Invalid thinkingLevel (expected off|low|medium|high)" });
+      }
       await activeSession.setThinkingLevel(body.thinkingLevel as ThinkingLevel);
     }
     return sendJson(res, 200, { ok: true, snapshot: sessionSnapshot() });
@@ -2191,11 +2479,20 @@ await initSession();
 
 const server = createServer((req, res) => {
   handleRequest(req, res).catch((err) => {
-    logger.error("http_request_error", {
-      message: err instanceof Error ? err.message : String(err),
-    });
+    const message = err instanceof Error ? err.message : String(err);
+    if (err instanceof HttpRouteError || err instanceof KernError) {
+      const status = statusForError(err);
+      logger.warn("http_request_rejected", { status, message });
+      if (!res.headersSent) {
+        sendJson(res, status, { error: message });
+      } else {
+        res.end();
+      }
+      return;
+    }
+    logger.error("http_request_error", { message });
     if (!res.headersSent) {
-      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      sendJson(res, 500, { error: message });
     } else {
       res.end();
     }

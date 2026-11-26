@@ -34,7 +34,7 @@ const TOOL_GROUP_SHORTHANDS: Record<string, string[]> = {
   readonly: ["read", "grep", "find", "git-status", "git-diff", "git-log"],
   "read-only": ["read", "grep", "find", "git-status", "git-diff", "git-log"],
   coding: ["read", "write", "edit", "bash", "grep", "find", "git-status", "git-diff"],
-  research: ["web-fetch", "read", "grep", "find"],
+  research: ["web-search", "web-fetch", "read", "grep", "find"],
 };
 
 export const SUBAGENT_FORMAT_GUIDE = [
@@ -720,7 +720,7 @@ export function renderSubagentTemplate(entry: SubagentConfigEntry, format: Subag
     return [
       "# Kern Subagent Configuration (YAML)",
       "# mode: readonly | write  ·  isolation: readonly | exclusive | worktree",
-      "# tools shorthands: readonly | coding | research  (or list: read, grep, find, write, edit, bash, git-diff, web-fetch)",
+      "# tools shorthands: readonly | coding | research  (or list: read, grep, find, write, edit, bash, git-diff, web-search, web-fetch)",
       renderSubagentYaml(entry).trimEnd(),
       "",
     ].join("\n");

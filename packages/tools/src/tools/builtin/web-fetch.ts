@@ -51,7 +51,36 @@ export function isBlockedIp(rawIp: string): boolean {
   return true;
 }
 
-async function assertSafeUrl(rawUrl: string): Promise<URL> {
+function isLocalHost(host: string): boolean {
+  return !host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal");
+}
+
+function normalizeDomainRule(raw: string): { host: string; pathPrefix: string } {
+  let cleaned = raw.trim().toLowerCase();
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) {
+    cleaned = cleaned.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+  }
+  const slashIdx = cleaned.indexOf("/");
+  const host = (slashIdx === -1 ? cleaned : cleaned.slice(0, slashIdx)).replace(/:\d+$/, "").replace(/^\.+|\.+$/g, "");
+  const pathPrefix = slashIdx === -1 ? "" : cleaned.slice(slashIdx).replace(/\/+$/, "");
+  if (!host || /\s|\*/.test(host) || !host.includes(".") || isLocalHost(host) || (isIP(host) && isBlockedIp(host))) {
+    throw new Error(`Invalid domain rule "${raw}"`);
+  }
+  return { host, pathPrefix };
+}
+
+function matchesDomainRule(url: URL, rule: { host: string; pathPrefix: string }): boolean {
+  const host = url.hostname.toLowerCase();
+  if (host !== rule.host && !host.endsWith(`.${rule.host}`)) return false;
+  if (!rule.pathPrefix) return true;
+  const path = url.pathname.toLowerCase();
+  return path === rule.pathPrefix || path.startsWith(`${rule.pathPrefix}/`);
+}
+
+async function assertSafeUrl(
+  rawUrl: string,
+  domainFilter?: { allowed: Array<{ host: string; pathPrefix: string }>; blocked: Array<{ host: string; pathPrefix: string }> },
+): Promise<URL> {
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -62,8 +91,16 @@ async function assertSafeUrl(rawUrl: string): Promise<URL> {
     throw new Error(`Unsupported protocol "${url.protocol}": only http and https are allowed`);
   }
   const host = url.hostname.toLowerCase();
-  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
+  if (isLocalHost(host)) {
     throw new Error(`Blocked host "${host}" (local/private addresses are disallowed)`);
+  }
+  if (domainFilter) {
+    if (domainFilter.allowed.length > 0 && !domainFilter.allowed.some((r) => matchesDomainRule(url, r))) {
+      throw new Error(`Blocked URL "${url.toString()}" (not in allowedDomains)`);
+    }
+    if (domainFilter.blocked.length > 0 && domainFilter.blocked.some((r) => matchesDomainRule(url, r))) {
+      throw new Error(`Blocked URL "${url.toString()}" (matched blockedDomains)`);
+    }
   }
   if (isIP(host)) {
     if (isBlockedIp(host)) {
@@ -84,9 +121,17 @@ async function assertSafeUrl(rawUrl: string): Promise<URL> {
 }
 
 export function htmlToReadableText(html: string): string {
-  return html
-    .replace(/<(script|style|noscript|svg|template)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
-    .replace(/<!--[\s\S]*?-->/g, "")
+  const cleaned = html
+    .replace(/<(script|style|noscript|svg|template|iframe)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(/<!--[\s\S]*?-->/g, "");
+
+  const mainMatch =
+    cleaned.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i) ??
+    cleaned.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i);
+  const candidate = mainMatch && mainMatch[1] && mainMatch[1].length > 180 ? mainMatch[1] : cleaned;
+
+  return candidate
+    .replace(/<(nav|aside|footer)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
     .replace(/<\/?(?:p|div|section|article|header|footer|main|nav|h[1-6]|li|tr|blockquote|pre|br|hr)\b[^>]*>/gi, "\n")
     .replace(/<[^>]+>/g, "")
     .replace(/&nbsp;/gi, " ")
@@ -94,7 +139,16 @@ export function htmlToReadableText(html: string): string {
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, num: string) => {
+      const code = Number(num);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : "";
+    })
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200D\uFEFF]/g, "")
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -104,24 +158,54 @@ export interface WebFetchArgs {
   url: string;
   raw?: boolean;
   timeoutMs?: number;
+  allowedDomains?: string[];
+  blockedDomains?: string[];
 }
 
 export function createWebFetchTool(): ToolDefinition<WebFetchArgs> {
   return {
     name: "web-fetch",
-    description: "Fetch an HTTP/HTTPS URL and return readable text (HTML converted to text, JSON formatted, SSRF-protected)",
+    description:
+      "Fetch an HTTP/HTTPS URL and return readable text (reader-mode HTML extraction, JSON formatting, SSRF protection, optional mutually exclusive allowedDomains/blockedDomains).",
     inputSchema: {
       type: "object",
       properties: {
         url: { type: "string", description: "HTTP or HTTPS URL to fetch" },
         raw: { type: "boolean", default: false, description: "Return raw HTML/body without stripping tags" },
         timeoutMs: { type: "integer", minimum: 1000, maximum: 30000, default: DEFAULT_FETCH_TIMEOUT_MS },
+        allowedDomains: {
+          type: "array",
+          items: { type: "string" },
+          description: "Allowlist of hostnames or host/path rules checked across redirects (mutually exclusive with blockedDomains)",
+        },
+        blockedDomains: {
+          type: "array",
+          items: { type: "string" },
+          description: "Blocklist of hostnames or host/path rules checked across redirects (mutually exclusive with allowedDomains)",
+        },
       },
       required: ["url"],
     },
     sideEffect: "network",
     annotations: { readOnlyHint: true, openWorldHint: true },
     async execute(args, ctx): Promise<ToolResult> {
+      const allowedClean = (args.allowedDomains ?? []).map((d) => d.trim()).filter(Boolean);
+      const blockedClean = (args.blockedDomains ?? []).map((d) => d.trim()).filter(Boolean);
+      if (allowedClean.length > 0 && blockedClean.length > 0) {
+        return textResult("allowedDomains and blockedDomains are mutually exclusive — specify only one.", true, {
+          code: "E_TOOL_INVALID_ARGS",
+        });
+      }
+      let domainFilter: { allowed: Array<{ host: string; pathPrefix: string }>; blocked: Array<{ host: string; pathPrefix: string }> };
+      try {
+        domainFilter = {
+          allowed: allowedClean.map(normalizeDomainRule),
+          blocked: blockedClean.map(normalizeDomainRule),
+        };
+      } catch (err) {
+        return textResult(err instanceof Error ? err.message : String(err), true, { code: "E_TOOL_INVALID_ARGS" });
+      }
+
       const timeoutMs = Math.max(1000, Math.min(30_000, args.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS));
       const ctrl = new AbortController();
       const onParentAbort = () => ctrl.abort();
@@ -130,7 +214,7 @@ export function createWebFetchTool(): ToolDefinition<WebFetchArgs> {
       const timer = setTimeout(() => ctrl.abort(), timeoutMs);
 
       try {
-        let currentUrl = await assertSafeUrl(args.url);
+        let currentUrl = await assertSafeUrl(args.url, domainFilter);
         let response: Response | null = null;
         for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
           response = await fetch(currentUrl.toString(), {
@@ -149,7 +233,7 @@ export function createWebFetchTool(): ToolDefinition<WebFetchArgs> {
               return textResult(`Too many redirects (>${MAX_REDIRECTS}) fetching ${args.url}`, true, { code: "E_TOOL_FAILED" });
             }
             const next = new URL(loc, currentUrl).toString();
-            currentUrl = await assertSafeUrl(next);
+            currentUrl = await assertSafeUrl(next, domainFilter);
             continue;
           }
           break;

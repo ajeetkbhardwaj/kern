@@ -61,6 +61,7 @@ describe("Phase 5 session runtime + settings", () => {
       "find",
       "todo",
       "web-fetch",
+      "web-search",
       "ask-user",
       "create-subagent",
     ]);
@@ -74,6 +75,7 @@ describe("Phase 5 session runtime + settings", () => {
       enableSubagents: false,
     });
     expect(noSub.session.toolNames()).not.toContain("create-subagent");
+    expect(noSub.session.toolNames()).toContain("web-search");
     noSub.session.dispose();
   });
 
@@ -559,4 +561,200 @@ describe("Phase 5 session runtime + settings", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("discovers skills from .kern/skills and userSkillsDir (~/.kern/skills) with .kern/skills precedence", async () => {
+    const root = mkdtempSync(join(tmpdir(), "kern-skill-paths-"));
+    const userSkills = join(root, "user-home", ".kern", "skills");
+    try {
+      mkdirSync(join(root, ".kern", "skills", "deploy-check"), { recursive: true });
+      mkdirSync(join(root, ".agents", "skills", "deploy-check"), { recursive: true });
+      mkdirSync(join(userSkills, "global-helper"), { recursive: true });
+      mkdirSync(join(userSkills, "deploy-check"), { recursive: true });
+
+      writeFileSync(
+        join(root, ".kern", "skills", "deploy-check", "SKILL.md"),
+        "---\nname: deploy-check\ndescription: Project .kern deploy check\nallowed-tools: [read, grep]\n---\nUse project .kern rules.",
+      );
+      writeFileSync(
+        join(root, ".agents", "skills", "deploy-check", "SKILL.md"),
+        "---\nname: deploy-check\ndescription: Agents fallback deploy check\n---\nFallback.",
+      );
+      writeFileSync(
+        join(userSkills, "deploy-check", "SKILL.md"),
+        "---\nname: deploy-check\ndescription: User global deploy check\n---\nUser fallback.",
+      );
+      writeFileSync(
+        join(userSkills, "global-helper", "SKILL.md"),
+        "---\nname: global-helper\ndescription: Global helper skill\n---\nHelp globally.",
+      );
+
+      const { ResourceLoader } = await import("@kern/agent-core");
+      const loader = new ResourceLoader({ userSkillsDir: userSkills });
+      const ctx = await loader.load(root);
+
+      const deploy = ctx.skills.find((s) => s.name === "deploy-check");
+      const globalHelper = ctx.skills.find((s) => s.name === "global-helper");
+      expect(deploy?.description).toBe("Project .kern deploy check");
+      expect(deploy?.allowedTools).toEqual(["read", "grep"]);
+      expect(globalHelper?.description).toBe("Global helper skill");
+
+      const resolved = await resolveSkillInvocation("/skill:global-helper run check", root, loader);
+      expect(resolved.error).toBeUndefined();
+      expect(resolved.skill?.name).toBe("global-helper");
+      expect(resolved.expandedPrompt).toContain("Help globally.");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces skill allowed-tools during /skill:<name> execution, blocks disallowed calls, and restores tools afterward", async () => {
+    const root = mkdtempSync(join(tmpdir(), "kern-skill-allowed-"));
+    try {
+      mkdirSync(join(root, ".kern", "skills", "read-auditor"), { recursive: true });
+      writeFileSync(join(root, "note.txt"), "audit-ok\n");
+      writeFileSync(
+        join(root, ".kern", "skills", "read-auditor", "SKILL.md"),
+        "---\nname: read-auditor\ndescription: Strict read-only auditor\nallowed-tools: [read, grep]\n---\nAudit files using read/grep only.",
+      );
+
+      let phase: "skill-1" | "skill-2" | "normal" = "skill-1";
+      const seenToolNamesPerRequest: string[][] = [];
+      const model: ModelAdapter = {
+        info: { provider: "mock", modelId: "mock-skill", contextWindow: 32_000, maxOutputTokens: 1000 },
+        async *stream(req: ModelRequest): AsyncIterable<ModelStreamEvent> {
+          seenToolNamesPerRequest.push(req.tools.map((t) => t.name));
+          if (phase === "skill-1") {
+            phase = "skill-2";
+            // Attempt BOTH an allowed tool (read) and a disallowed tool (bash)
+            yield { type: "tool_call_complete", call: { type: "tool_call", id: "t_read", name: "read", arguments: { path: "note.txt" } } };
+            yield { type: "tool_call_complete", call: { type: "tool_call", id: "t_bash", name: "bash", arguments: { command: "echo should-not-run" } } };
+            yield { type: "finished", reason: "tool_use" };
+            return;
+          }
+          if (phase === "skill-2") {
+            phase = "normal";
+            const toolResults = req.messages.filter((m) => m.role === "tool");
+            const summary = toolResults
+              .map((m) => (m.content[0]?.type === "tool_result" ? `${m.content[0].isError}:${m.content[0].content[0]?.text ?? ""}` : ""))
+              .join(" | ");
+            yield { type: "text_delta", delta: `Skill done -> ${summary}` };
+            yield { type: "finished", reason: "stop" };
+            return;
+          }
+          yield { type: "text_delta", delta: "Normal turn complete" };
+          yield { type: "finished", reason: "stop" };
+        },
+      };
+
+      const { session, manager } = await createAgentSession({
+        cwd: root,
+        storageRoot: join(root, "sessions"),
+        loadResources: false,
+        enableCompaction: false,
+        enableConnects: false,
+        safetyMode: "autonomous",
+        model,
+      });
+
+      await session.prompt("/skill:read-auditor Inspect note.txt");
+
+      // Turn 1 & Turn 2 only exposed read + grep schemas
+      expect(seenToolNamesPerRequest[0]).toEqual(["read", "grep"]);
+      expect(seenToolNamesPerRequest[1]).toEqual(["read", "grep"]);
+
+      const msgs = manager.getActiveMessages();
+      const last = msgs[msgs.length - 1];
+      const finalText = last?.message.content.find((b) => b.type === "text");
+      const textOut = finalText?.type === "text" ? finalText.text : "";
+      expect(textOut).toContain("audit-ok");
+      expect(textOut).toContain('not allowed in the current active tool scope');
+
+      // Normal turn immediately afterward sees all tools restored
+      await session.prompt("Follow-up normal prompt");
+      expect(seenToolNamesPerRequest[2]).toContain("bash");
+      expect(seenToolNamesPerRequest[2]).toContain("write");
+      expect(seenToolNamesPerRequest[2]).toContain("read");
+
+      session.dispose();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts an in-flight turn via session.abort() and keeps the session reusable", async () => {
+    const root = mkdtempSync(join(tmpdir(), "kern-abort-"));
+    try {
+      let callIdx = 0;
+      const events: string[] = [];
+      let streamStartedResolve: (() => void) | null = null;
+      const streamStarted = new Promise<void>((resolve) => {
+        streamStartedResolve = resolve;
+      });
+      const model: ModelAdapter = {
+        info: { provider: "mock", modelId: "mock-abort", contextWindow: 32_000, maxOutputTokens: 1000 },
+        async *stream(req: ModelRequest): AsyncIterable<ModelStreamEvent> {
+          callIdx += 1;
+          if (callIdx === 1) {
+            yield { type: "text_delta", delta: "starting..." };
+            streamStartedResolve?.();
+            await new Promise<void>((resolve, reject) => {
+              const abortErr = () => {
+                const err = new Error("aborted");
+                err.name = "AbortError";
+                reject(err);
+              };
+              if (req.signal?.aborted) {
+                abortErr();
+                return;
+              }
+              const t = setTimeout(resolve, 10_000);
+              req.signal?.addEventListener("abort", () => {
+                clearTimeout(t);
+                abortErr();
+              }, { once: true });
+            });
+            yield { type: "finished", reason: "stop" };
+            return;
+          }
+          yield { type: "text_delta", delta: "recovered cleanly" };
+          yield { type: "finished", reason: "stop" };
+        },
+      };
+
+      const { session, manager } = await createAgentSession({
+        cwd: root,
+        storageRoot: join(root, "sessions"),
+        loadResources: false,
+        enableCompaction: false,
+        enableConnects: false,
+        model,
+      });
+
+      session.subscribe((ev) => {
+        if (ev.type === "agent_end") events.push(`agent_end:${ev.reason}`);
+        else events.push(ev.type);
+      });
+
+      expect(session.abort?.()).toBe(false);
+
+      const promptPromise = session.prompt("Long task");
+      await streamStarted;
+      expect(session.isBusy()).toBe(true);
+      expect(session.abort?.()).toBe(true);
+
+      await promptPromise;
+      expect(session.isBusy()).toBe(false);
+      expect(events).toContain("agent_end:aborted");
+      expect(events).toContain("agent_settled");
+
+      await session.prompt("Next task after stop");
+      const last = manager.getActiveMessages().at(-1);
+      const txt = last?.message.content.find((b) => b.type === "text");
+      expect(txt?.type === "text" ? txt.text : "").toBe("recovered cleanly");
+
+      session.dispose();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 15_000);
 });
