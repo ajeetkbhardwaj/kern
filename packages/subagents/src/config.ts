@@ -718,7 +718,7 @@ export function renderSubagentTemplate(entry: SubagentConfigEntry, format: Subag
   }
   if (format === "yaml") {
     return [
-      "# Kern Subagent Configuration (YAML)",
+      "# Abhikarta Subagent Configuration (YAML)",
       "# mode: readonly | write  ·  isolation: readonly | exclusive | worktree",
       "# tools shorthands: readonly | coding | research  (or list: read, grep, find, write, edit, bash, git-diff, web-search, web-fetch)",
       renderSubagentYaml(entry).trimEnd(),
@@ -824,7 +824,7 @@ function resolveEntry(
     const saved = opts.trustMap?.[`${resolve(cwd)}::${name}`];
     if (saved !== fp) {
       trusted = false;
-      trustReason = `Project subagent "${name}" (${kind === "a2a" ? "remote A2A" : mode}) requires trust approval (run /agents trust ${name} or kern agents trust ${name}).`;
+      trustReason = `Project subagent "${name}" (${kind === "a2a" ? "remote A2A" : mode}) requires trust approval (run /agents trust ${name} or abhikarta agents trust ${name}).`;
     }
   }
 

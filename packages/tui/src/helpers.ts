@@ -221,7 +221,7 @@ export function resolveExportPath(
 	sessionId?: string | null,
 ): { ok: true; path: string } | { ok: false; error: string } {
 	const root = resolve(cwd);
-	const rawTarget = file ?? join(root, `kern-session-${sessionId ?? "export"}.md`);
+	const rawTarget = file ?? join(root, `abhikarta-session-${sessionId ?? "export"}.md`);
 	try {
 		const target = resolve(root, rawTarget);
 		const rel = relative(root, target);
@@ -238,7 +238,7 @@ export function buildSessionExportMarkdown(
 	entries: readonly SessionEntry[],
 	meta: { provider: string; modelId: string; cwd: string },
 ): string {
-	const lines: string[] = [`# kern session`, ""];
+	const lines: string[] = [`# abhikarta session`, ""];
 	lines.push(`- model: ${meta.provider}/${meta.modelId}`, `- cwd: ${meta.cwd}`, "");
 	for (const entry of entries) {
 		if (entry.type === "message") {

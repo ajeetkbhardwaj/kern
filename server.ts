@@ -2,6 +2,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { randomUUID } from "node:crypto";
 import {
   createAgentSession,
+  createUnconfiguredModel,
+  isUnconfiguredModel,
   CONNECTOR_PRESETS,
   SUBAGENT_FORMAT_GUIDE,
   SUBAGENT_PRESETS,
@@ -302,7 +304,7 @@ const INDEX_HTML = `<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Kern — Terminal Coding Agent Kernel</title>
+  <title>Abhikarta — Coding Agent Workbench</title>
   <style>
     :root {
       color-scheme: dark;
@@ -598,7 +600,7 @@ const INDEX_HTML = `<!doctype html>
   <header>
     <div class="brand">
       <span class="dot"></span>
-      <span>KERN</span>
+      <span>ABHIKARTA</span>
       <span class="badge">v1.0.0</span>
       <span class="badge" id="model-badge">model: <strong>loading…</strong></span>
     </div>
@@ -1042,8 +1044,13 @@ const INDEX_HTML = `<!doctype html>
       setRunning(Boolean(snap.busy));
       document.getElementById("session-badge").innerHTML =
         "session: <strong>" + (snap.sessionName || snap.sessionId || "-") + "</strong>";
-      document.getElementById("model-badge").innerHTML =
-        "model: <strong>" + snap.model.provider + "/" + snap.model.modelId + "</strong>";
+      const modelBadgeEl = document.getElementById("model-badge");
+      if (snap.model.provider === "unconfigured") {
+        modelBadgeEl.innerHTML = "model: <strong>not logged in</strong>";
+      } else {
+        modelBadgeEl.innerHTML =
+          "model: <strong>" + snap.model.provider + "/" + snap.model.modelId + "</strong>";
+      }
       document.getElementById("sel-safety").value = snap.safetyMode;
       document.getElementById("sel-approval").value = snap.approvalMode;
       document.getElementById("sel-thinking").value = snap.thinkingLevel;
@@ -1479,12 +1486,16 @@ const INDEX_HTML = `<!doctype html>
         const auth = await authRes.json();
         const list = auth.loggedInProviders || [];
         if (list.length === 0) {
-          addEntry("system", "auth", "No saved provider credentials in ~/.kern/auth.json.");
-          return;
+          if (!auth.configured) {
+            addEntry("system", "auth", "No saved provider credentials in ~/.kern/auth.json.");
+            return;
+          }
+          body = { provider: auth.activeProvider };
+        } else {
+          const active = auth.activeProvider;
+          const target = list.find((i) => i.provider === active)?.provider || list[0].provider;
+          body = { provider: target };
         }
-        const active = auth.activeProvider;
-        const target = list.find((i) => i.provider === active)?.provider || list[0].provider;
-        body = { provider: target };
       }
       const res = await fetch("/api/logout", {
         method: "POST",
@@ -1496,6 +1507,8 @@ const INDEX_HTML = `<!doctype html>
         addEntry("error", "logout", data.error || "Logout failed");
       } else if (data.loggedOut?.length) {
         addEntry("system", "auth", "Logged out of " + data.loggedOut.join(", ") + " (removed from ~/.kern/auth.json).");
+      } else if (data.model?.provider === "unconfigured") {
+        addEntry("system", "auth", "Disconnected active model.");
       } else {
         addEntry("system", "auth", "No saved credentials removed.");
       }
@@ -1527,7 +1540,7 @@ const INDEX_HTML = `<!doctype html>
       const baseUrlEl = document.getElementById("cfg-baseurl");
       const modelEl = document.getElementById("cfg-model");
       const matchedPreset = (data.presets || []).find((p) => p.name === activeProvider);
-      if (activeProvider && activeProvider !== "echo" && (!providerEl.value.trim() || providerEl.value.trim() === activeProvider)) {
+      if (activeProvider && activeProvider !== "unconfigured" && (!providerEl.value.trim() || providerEl.value.trim() === activeProvider)) {
         providerEl.value = activeProvider;
         if (matchedPreset) {
           presetSel.value = matchedPreset.name;
@@ -1549,6 +1562,7 @@ const INDEX_HTML = `<!doctype html>
         modelId: document.getElementById("cfg-model").value.trim(),
         apiKey: document.getElementById("cfg-apikey").value.trim() || undefined,
         save: true,
+        makeDefault: true,
       };
       const res = await fetch("/api/login", {
         method: "POST",
@@ -1887,7 +1901,7 @@ const INDEX_HTML = `<!doctype html>
         case "agent_error": {
           promptSawAgentError = true;
           const extra = ev.error.code === "E_MODEL_AUTH"
-            ? "\\nTip: Click 'Connect Model' in the top bar to update your API key, check model/account permissions, or switch providers."
+            ? "\\nTip: Click 'Login' in the top bar to enter your provider credentials or switch providers."
             : "";
           addEntry("error", "agent_error (" + ev.error.code + ")", ev.error.message + extra);
           streamingEl = null;
@@ -1913,12 +1927,15 @@ const INDEX_HTML = `<!doctype html>
 
     (async () => {
       const snap = await refreshSession();
+      const modelStatusLine = snap.model.provider === "unconfigured"
+        ? "No model connected yet. Click 'Login' in the top bar (or run /login) to sign in with your own provider credentials."
+        : "Active model: " + snap.model.provider + "/" + snap.model.modelId + ".";
       addEntry(
         "system",
-        "kern",
-        "Kern runtime ready (" + snap.sessionId + ").\\n" +
-        "Active model: " + snap.model.provider + "/" + snap.model.modelId + ".\\n" +
-        "Type /help for commands, click any tool on the right, or connect an OpenAI-compatible model."
+        "abhikarta",
+        "Abhikarta runtime ready (" + snap.sessionId + ").\\n" +
+        modelStatusLine + "\\n" +
+        "Type /help for commands or click any tool on the right."
       );
       for (const m of snap.messages || []) {
         const text = (m.content || [])
@@ -2257,8 +2274,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
   if (method === "GET" && url.pathname === "/api/auth") {
     const auth = await loadAuth();
+    const model = activeSession.modelInfo();
     return sendJson(res, 200, {
-      activeProvider: activeSession.modelInfo().provider,
+      configured: !isUnconfiguredModel(model),
+      activeProvider: model.provider,
       loggedInProviders: Object.entries(auth).map(([provider, entry]) => ({
         provider,
         maskedKey: maskKey(entry.apiKey ?? ""),
@@ -2333,11 +2352,17 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         loggedOut.push(p);
       }
     }
+    const activeProvider = activeSession.modelInfo().provider;
+    if (!isUnconfiguredModel(activeSession.modelInfo()) && (all || targets.includes(activeProvider))) {
+      await activeSession.setModel(createUnconfiguredModel());
+    }
     const remaining = await loadAuth();
     return sendJson(res, 200, {
       ok: true,
       loggedOut,
       loggedInProviders: Object.keys(remaining),
+      model: activeSession.modelInfo(),
+      snapshot: sessionSnapshot(),
     });
   }
 
@@ -2504,12 +2529,12 @@ server.on("error", (err) => {
     port: PORT,
     message: err instanceof Error ? err.message : String(err),
   });
-  process.stderr.write(`Kern web server failed on ${HOST}:${PORT}: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.stderr.write(`Abhikarta web server failed on ${HOST}:${PORT}: ${err instanceof Error ? err.message : String(err)}\n`);
   process.exit(1);
 });
 
 server.listen(PORT, HOST, () => {
-  process.stdout.write(`Kern web workbench listening on http://${HOST}:${PORT}\n`);
+  process.stdout.write(`Abhikarta web workbench listening on http://${HOST}:${PORT}\n`);
 });
 
 let shuttingDown = false;

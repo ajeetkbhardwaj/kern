@@ -4,7 +4,7 @@ import type { JsonSchema, ToolAnnotations } from "@kern/protocol";
 import type { McpPromptInfo, McpResourceInfo, ResolvedMcpServerDef } from "./types.js";
 
 const PROTOCOL_VERSION = "2024-11-05";
-const CLIENT_INFO = { name: "kern", version: "1.0.0" };
+const CLIENT_INFO = { name: "abhikarta", version: "1.0.0" };
 
 export interface RawMcpTool {
   name: string;
@@ -96,7 +96,7 @@ function listChangedKindForMethod(method: unknown): McpListChangedKind | null {
 function formatHttpAuthError(status: number, context: string, res: Response, errBody: string): Error {
   if (status === 401 || status === 403) {
     const wwwAuth = res.headers?.get?.("www-authenticate")?.trim();
-    const hint = `Authentication required (HTTP ${status}) on ${context}. Configure an Authorization Bearer token header via /mcp, \`kern mcp add --header "Authorization=Bearer $TOKEN"\`, or ~/.kern/mcp.json.`;
+    const hint = `Authentication required (HTTP ${status}) on ${context}. Configure an Authorization Bearer token header via /mcp, \`abhikarta mcp add --header "Authorization=Bearer $TOKEN"\`, or ~/.kern/mcp.json.`;
     const extra = [wwwAuth ? `WWW-Authenticate: ${wwwAuth.slice(0, 160)}` : "", errBody ? errBody.slice(0, 160) : ""]
       .filter(Boolean)
       .join(" | ");

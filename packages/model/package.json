@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Provider-neutral model adapter + fake model for tests.",
+  "description": "Provider-neutral OpenAI-compatible model adapter and credential discovery.",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {

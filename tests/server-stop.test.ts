@@ -327,4 +327,80 @@ describe("server.ts stop / abort support", () => {
       rmSync(tmpHome, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it("starts unconfigured (never fake/fake-v1), rejects unauthenticated prompts, and resets to unconfigured on logout", async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), "kern-srv-unconf-"));
+    const port = await getFreePort();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const tsxBin = resolve(process.cwd(), "node_modules/.bin/tsx");
+    const serverEntry = resolve(process.cwd(), "server.ts");
+    const child = spawn(tsxBin, ["--conditions=development", serverEntry], {
+      env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, KERN_PORT: String(port) },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      let ready = false;
+      for (let i = 0; i < 40; i++) {
+        try {
+          const r = await fetch(`${baseUrl}/api/health`);
+          if (r.ok) {
+            ready = true;
+            break;
+          }
+        } catch {
+          // retry
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      expect(ready).toBe(true);
+
+      const health = (await (await fetch(`${baseUrl}/api/health`)).json()) as { model: { provider: string; modelId: string } };
+      expect(health.model.provider).toBe("unconfigured");
+      expect(health.model.modelId).toBe("not-logged-in");
+
+      const authBefore = (await (await fetch(`${baseUrl}/api/auth`)).json()) as { configured: boolean; activeProvider: string };
+      expect(authBefore).toMatchObject({ configured: false, activeProvider: "unconfigured" });
+
+      const unauthPrompt = await fetch(`${baseUrl}/api/prompt`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: "hello" }),
+      });
+      expect(unauthPrompt.status).toBe(422);
+      const unauthData = (await unauthPrompt.json()) as { ok: boolean; code?: string };
+      expect(unauthData).toMatchObject({ ok: false, code: "E_MODEL_AUTH" });
+
+      const loginRes = await fetch(`${baseUrl}/api/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          provider: "openai",
+          modelId: "gpt-4o-mini",
+          baseUrl: "http://127.0.0.1:9/v1",
+          apiKey: "sk-user-owned-credential-1234",
+          save: true,
+          makeDefault: true,
+        }),
+      });
+      expect(loginRes.ok).toBe(true);
+      const authAfterLogin = (await (await fetch(`${baseUrl}/api/auth`)).json()) as { configured: boolean; activeProvider: string; loggedInProviders: Array<{ provider: string }> };
+      expect(authAfterLogin.configured).toBe(true);
+      expect(authAfterLogin.activeProvider).toBe("openai");
+      expect(authAfterLogin.loggedInProviders.some((p) => p.provider === "openai")).toBe(true);
+
+      const logoutRes = await fetch(`${baseUrl}/api/logout`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provider: "openai" }),
+      });
+      expect(logoutRes.ok).toBe(true);
+      const logoutData = (await logoutRes.json()) as { ok: boolean; loggedOut: string[]; model: { provider: string } };
+      expect(logoutData.ok).toBe(true);
+      expect(logoutData.loggedOut).toEqual(["openai"]);
+      expect(logoutData.model.provider).toBe("unconfigured");
+    } finally {
+      child.kill();
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

@@ -95,7 +95,7 @@ export async function fetchReadablePage(
         redirect: "manual",
         signal: opts.signal,
         headers: {
-          "user-agent": "kern-coding-agent/1.0",
+          "user-agent": "abhikarta-coding-agent/1.0",
           accept: "text/markdown, text/plain, text/html;q=0.9, application/json;q=0.8",
         },
       });

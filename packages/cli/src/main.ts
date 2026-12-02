@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createAgentSession, resolveSkillInvocation } from "@kern/coding-agent";
+import { createAgentSession, createUnconfiguredModel, isUnconfiguredModel, resolveSkillInvocation } from "@kern/coding-agent";
 import { CONNECTOR_PRESETS, ConnectManager, findConnectorPreset, type McpServerConfigEntry, type McpTransportType } from "@kern/connects";
 import {
   SUBAGENT_FORMAT_GUIDE,
@@ -180,7 +180,7 @@ function parseArgs(argv: string[]): CliFlags {
       if (!next) throw new Error("--cwd requires a directory");
       flags.cwd = next;
     } else if (arg === "--version" || arg === "-v") {
-      process.stdout.write(`kern v${KERN_VERSION}\n`);
+      process.stdout.write(`abhikarta v${KERN_VERSION}\n`);
       process.exit(0);
     } else if (arg === "--help" || arg === "-h") {
       printHelp();
@@ -211,7 +211,7 @@ function buildBudgets(flags: CliFlags) {
 
 function printHelp(): void {
   process.stdout.write(
-    `kern v${KERN_VERSION} — minimal coding agent kernel\n\nUsage:\n  kern [flags] [prompt]\n  kern login [provider] [--base-url URL] [--model ID] [--api-key KEY] [--default] [--list]\n  kern logout [provider] [--all]\n  kern mcp <list|presets|add|remove|test|trust> [options]\n  kern agents <list|presets|add|remove|enable|disable|trust> [options]\n\nFlags:\n  --read-only                   Only allow read-only tools (read, grep, find, git-status/diff/log)\n  --max-cost N                  Cap session cost in USD\n  --max-input-tokens N          Cap input tokens for the session\n  --max-output-tokens N         Cap output tokens for the session\n  --max-total-tokens N          Cap total tokens for the session\n  --max-turns N                 Cap model turns per user run\n  --max-wall-time-ms N          Cap wall-clock duration (ms) per user run\n  --max-tool-calls-per-turn N   Cap tool calls in a single turn\n  --max-total-tool-calls N      Cap total tool calls in a user run\n  --cwd DIR                     Workspace root (default: cwd)\n  --no-resources                Skip AGENTS.md / skill discovery\n  --no-compaction               Disable automatic compaction\n  --no-mcp                      Disable automatic MCP connector discovery\n  --no-agents                   Disable specialist subagent & A2A discovery\n  --resume                      Resume the most recent session\n  --session ID|PATH             Resume a specific session by ID or JSONL file path\n  --interactive, -i             Start interactive TUI\n  --print                       Force single-prompt print mode (no TUI)\n  --json                        Emit NDJSON agent events in non-interactive mode (implies --print)\n  --list-models                 List available models (configured + live) and exit\n  --provider NAME               Provider from models.json (or KERN_PROVIDER)\n  --model ID                    Model id, optionally provider/id (or KERN_MODEL)\n  --base-url URL                Override endpoint base URL (or KERN_BASE_URL)\n  --api-key KEY                 Override API key (or KERN_API_KEY)\n  --safety MODE                 Safety mode: strict, balanced, restricted, autonomous (default: balanced)\n  --rpc                         JSON-RPC mode (stdin/stdout)\n  --validate-config             Validate config files and exit\n  --config PATH                 Config file path (default: ~/.kern/models.json)\n  --version, -v                 Show version and exit\n  --help, -h                    This message\n\nAuth Commands:\n  kern login [provider]         Log in to an LLM provider (saves key to ~/.kern/auth.json)\n  kern login --list             Show saved & configured provider credentials\n  kern logout [provider|--all]  Remove saved provider credentials from ~/.kern/auth.json\n\nMCP Commands:\n  kern mcp list                 Discover & test configured MCP servers (~/.kern/mcp.json, .mcp.json)\n  kern mcp presets              List built-in connector presets\n  kern mcp add <name> <target>  Add remote HTTP/SSE URL or stdio command [args...]\n  kern mcp remove <name>        Remove server from user/project config\n  kern mcp test [name]          Connect & verify tools/resources/prompts\n  kern mcp trust <name>         Approve an untrusted project stdio server\n\nSubagent & A2A Commands:\n  kern agents list              Discover configured specialists & remote A2A agents\n  kern agents presets           List opt-in specialist templates (none active by default)\n  kern agents add <name>        Add a local specialist or remote A2A agent (--preset, --a2a, --mode...)\n  kern agents remove <name>     Remove specialist from user/project config\n  kern agents enable|disable    Enable or disable a specialist without deleting config\n  kern agents trust <name>      Approve an untrusted project specialist (.kern/agents)\n\nBehavior:\n  On a TTY, Kern starts the TUI by default. Use --print for non-interactive output.\n  If a prompt is provided with the TUI, it is sent as the first message.\n`,
+    `abhikarta v${KERN_VERSION} — minimal coding agent kernel\n\nUsage:\n  abhikarta [flags] [prompt]\n  abhikarta login [provider] [--base-url URL] [--model ID] [--api-key KEY] [--default] [--list]\n  abhikarta logout [provider] [--all]\n  abhikarta mcp <list|presets|add|remove|test|trust> [options]\n  abhikarta agents <list|presets|add|remove|enable|disable|trust> [options]\n\nFlags:\n  --read-only                   Only allow read-only tools (read, grep, find, git-status/diff/log)\n  --max-cost N                  Cap session cost in USD\n  --max-input-tokens N          Cap input tokens for the session\n  --max-output-tokens N         Cap output tokens for the session\n  --max-total-tokens N          Cap total tokens for the session\n  --max-turns N                 Cap model turns per user run\n  --max-wall-time-ms N          Cap wall-clock duration (ms) per user run\n  --max-tool-calls-per-turn N   Cap tool calls in a single turn\n  --max-total-tool-calls N      Cap total tool calls in a user run\n  --cwd DIR                     Workspace root (default: cwd)\n  --no-resources                Skip AGENTS.md / skill discovery\n  --no-compaction               Disable automatic compaction\n  --no-mcp                      Disable automatic MCP connector discovery\n  --no-agents                   Disable specialist subagent & A2A discovery\n  --resume                      Resume the most recent session\n  --session ID|PATH             Resume a specific session by ID or JSONL file path\n  --interactive, -i             Start interactive TUI\n  --print                       Force single-prompt print mode (no TUI)\n  --json                        Emit NDJSON agent events in non-interactive mode (implies --print)\n  --list-models                 List available models (configured + live) and exit\n  --provider NAME               Provider from models.json (or KERN_PROVIDER)\n  --model ID                    Model id, optionally provider/id (or KERN_MODEL)\n  --base-url URL                Override endpoint base URL (or KERN_BASE_URL)\n  --api-key KEY                 Override API key (or KERN_API_KEY)\n  --safety MODE                 Safety mode: strict, balanced, restricted, autonomous (default: balanced)\n  --rpc                         JSON-RPC mode (stdin/stdout)\n  --validate-config             Validate config files and exit\n  --config PATH                 Config file path (default: ~/.kern/models.json)\n  --version, -v                 Show version and exit\n  --help, -h                    This message\n\nAuth Commands:\n  abhikarta login [provider]         Log in to an LLM provider (saves key to ~/.kern/auth.json)\n  abhikarta login --list             Show saved & configured provider credentials\n  abhikarta logout [provider|--all]  Remove saved provider credentials from ~/.kern/auth.json\n\nMCP Commands:\n  abhikarta mcp list                 Discover & test configured MCP servers (~/.kern/mcp.json, .mcp.json)\n  abhikarta mcp presets              List built-in connector presets\n  abhikarta mcp add <name> <target>  Add remote HTTP/SSE URL or stdio command [args...]\n  abhikarta mcp remove <name>        Remove server from user/project config\n  abhikarta mcp test [name]          Connect & verify tools/resources/prompts\n  abhikarta mcp trust <name>         Approve an untrusted project stdio server\n\nSubagent & A2A Commands:\n  abhikarta agents list              Discover configured specialists & remote A2A agents\n  abhikarta agents presets           List opt-in specialist templates (none active by default)\n  abhikarta agents add <name>        Add a local specialist or remote A2A agent (--preset, --a2a, --mode...)\n  abhikarta agents remove <name>     Remove specialist from user/project config\n  abhikarta agents enable|disable    Enable or disable a specialist without deleting config\n  abhikarta agents trust <name>      Approve an untrusted project specialist (.kern/agents)\n\nBehavior:\n  On a TTY, Abhikarta starts the TUI by default. Use --print for non-interactive output.\n  If a prompt is provided with the TUI, it is sent as the first message.\n`,
   );
 }
 
@@ -272,13 +272,13 @@ function askCliLine(prompt: string): Promise<string> {
 
 function printLoginHelp(): void {
   process.stdout.write(
-    `kern login — log in to an LLM provider\n\nUsage:\n  kern login [provider] [options]\n  kern login --list\n\nOptions:\n  --base-url URL   Provider OpenAI-compatible base URL\n  --model ID       Model id to configure for this provider\n  --api-key KEY    API key, $ENV_VAR, or !command (saved securely to ~/.kern/auth.json when literal)\n  --default        Set as default provider/model in ~/.kern/models.json\n  --no-test        Skip live /models probe\n  --list, --status List saved provider credentials\n  --cwd DIR        Workspace root (default: cwd)\n`,
+    `abhikarta login — log in to an LLM provider\n\nUsage:\n  abhikarta login [provider] [options]\n  abhikarta login --list\n\nOptions:\n  --base-url URL   Provider OpenAI-compatible base URL\n  --model ID       Model id to configure for this provider\n  --api-key KEY    API key, $ENV_VAR, or !command (saved securely to ~/.kern/auth.json when literal)\n  --default        Set as default provider/model in ~/.kern/models.json\n  --no-test        Skip live /models probe\n  --list, --status List saved provider credentials\n  --cwd DIR        Workspace root (default: cwd)\n`,
   );
 }
 
 function printLogoutHelp(): void {
   process.stdout.write(
-    `kern logout — clear saved provider credentials\n\nUsage:\n  kern logout [provider]\n  kern logout --all\n`,
+    `abhikarta logout — clear saved provider credentials\n\nUsage:\n  abhikarta logout [provider]\n  abhikarta logout --all\n`,
   );
 }
 
@@ -334,7 +334,7 @@ async function runLoginCli(argv: string[]): Promise<void> {
   if (listOnly) {
     const names = new Set([...Object.keys(auth), ...Object.keys(file.providers ?? {})]);
     if (names.size === 0) {
-      process.stdout.write("No logged-in or configured providers. Run `kern login` to add one.\n");
+      process.stdout.write("No logged-in or configured providers. Run `abhikarta login` to add one.\n");
       return;
     }
     for (const p of [...names].sort()) {
@@ -350,7 +350,7 @@ async function runLoginCli(argv: string[]): Promise<void> {
   let name = providerArg?.trim().toLowerCase();
   if (!name) {
     if (!process.stdin.isTTY) {
-      throw new Error("Usage: kern login <provider> [--base-url URL] [--model ID] [--api-key KEY] [--default]");
+      throw new Error("Usage: abhikarta login <provider> [--base-url URL] [--model ID] [--api-key KEY] [--default]");
     }
     process.stderr.write("Select provider:\n");
     const candidates = PROVIDER_PRESETS.map((p) => p.name);
@@ -479,7 +479,7 @@ async function runLogoutCli(argv: string[]): Promise<void> {
 
   if (!target) {
     if (!process.stdin.isTTY) {
-      throw new Error("Usage: kern logout <provider|--all>");
+      throw new Error("Usage: abhikarta logout <provider|--all>");
     }
     process.stderr.write("Logged-in providers:\n");
     saved.forEach((p, idx) => {
@@ -517,7 +517,7 @@ function parseKeyValuePair(raw: string): [string, string] {
 
 function printMcpHelp(): void {
   process.stdout.write(
-    `kern mcp — manage MCP servers & external tool connectors\n\nUsage:\n  kern mcp list [--cwd DIR]\n  kern mcp presets\n  kern mcp add <name> <url-or-command> [args...] [--project] [--transport stdio|http|sse] [--deferred] [--env KEY=VAL] [--header KEY=VAL] [--cwd DIR]\n  kern mcp add --preset <id> [name] [--project] [--deferred] [--env KEY=VAL] [--header KEY=VAL] [--cwd DIR]\n  kern mcp remove <name> [--user|--project] [--cwd DIR]\n  kern mcp enable <name> [--cwd DIR]\n  kern mcp disable <name> [--cwd DIR]\n  kern mcp test [name] [--cwd DIR]\n  kern mcp trust <name> [--cwd DIR]\n`,
+    `abhikarta mcp — manage MCP servers & external tool connectors\n\nUsage:\n  abhikarta mcp list [--cwd DIR]\n  abhikarta mcp presets\n  abhikarta mcp add <name> <url-or-command> [args...] [--project] [--transport stdio|http|sse] [--deferred] [--env KEY=VAL] [--header KEY=VAL] [--cwd DIR]\n  abhikarta mcp add --preset <id> [name] [--project] [--deferred] [--env KEY=VAL] [--header KEY=VAL] [--cwd DIR]\n  abhikarta mcp remove <name> [--user|--project] [--cwd DIR]\n  abhikarta mcp enable <name> [--cwd DIR]\n  abhikarta mcp disable <name> [--cwd DIR]\n  abhikarta mcp test [name] [--cwd DIR]\n  abhikarta mcp trust <name> [--cwd DIR]\n`,
   );
 }
 
@@ -560,7 +560,7 @@ async function runMcpCli(argv: string[], logger: ReturnType<typeof createLogger>
         throw new Error(`MCP server "${targetName}" not found in configuration.`);
       }
       if (filtered.length === 0) {
-        process.stdout.write("No MCP servers configured. Use `kern mcp add <name> <url-or-cmd>` or `kern mcp presets`.\n");
+        process.stdout.write("No MCP servers configured. Use `abhikarta mcp add <name> <url-or-cmd>` or `abhikarta mcp presets`.\n");
         return;
       }
       let hasFailure = false;
@@ -611,7 +611,7 @@ async function runMcpCli(argv: string[], logger: ReturnType<typeof createLogger>
         else if (a === "--deferred") deferred = true;
         else if (a === "--preset") {
           const next = rest[++i];
-          if (!next) throw new Error("--preset requires a preset id (see `kern mcp presets`)");
+          if (!next) throw new Error("--preset requires a preset id (see `abhikarta mcp presets`)");
           presetId = next;
         } else if (a === "--transport") {
           const next = rest[++i];
@@ -639,7 +639,7 @@ async function runMcpCli(argv: string[], logger: ReturnType<typeof createLogger>
       if (presetId) {
         const preset = findConnectorPreset(presetId);
         if (!preset) {
-          throw new Error(`Unknown MCP preset "${presetId}". Run \`kern mcp presets\` to list available presets.`);
+          throw new Error(`Unknown MCP preset "${presetId}". Run \`abhikarta mcp presets\` to list available presets.`);
         }
         name = pos[0] || preset.id;
         entry = {
@@ -658,7 +658,7 @@ async function runMcpCli(argv: string[], logger: ReturnType<typeof createLogger>
         const target = pos[1];
         if (!name || !target) {
           throw new Error(
-            "Usage: kern mcp add <name> <url-or-command> [args...] [--project] [--transport stdio|http|sse] [--deferred] [--env KEY=VAL] [--header KEY=VAL]",
+            "Usage: abhikarta mcp add <name> <url-or-command> [args...] [--project] [--transport stdio|http|sse] [--deferred] [--env KEY=VAL] [--header KEY=VAL]",
           );
         }
         const args = pos.slice(2);
@@ -696,7 +696,7 @@ async function runMcpCli(argv: string[], logger: ReturnType<typeof createLogger>
 
     if (sub === "enable" || sub === "disable") {
       const name = rest[0];
-      if (!name) throw new Error(`Usage: kern mcp ${sub} <name>`);
+      if (!name) throw new Error(`Usage: abhikarta mcp ${sub} <name>`);
       await mgr.discoverAndConnect();
       const status = await mgr.toggleServer(name, sub === "disable");
       process.stdout.write(`${status.name}: ${status.state} (${status.tools.length} tool(s))\n`);
@@ -716,7 +716,7 @@ async function runMcpCli(argv: string[], logger: ReturnType<typeof createLogger>
         else pos.push(a);
       }
       const name = pos[0];
-      if (!name) throw new Error("Usage: kern mcp remove <name> [--user|--project]");
+      if (!name) throw new Error("Usage: abhikarta mcp remove <name> [--user|--project]");
       await mgr.discoverAndConnect();
       const removed = await mgr.removeServer(name, { scope });
       process.stdout.write(removed ? `Removed MCP server "${name}".\n` : `MCP server "${name}" was not configured.\n`);
@@ -725,7 +725,7 @@ async function runMcpCli(argv: string[], logger: ReturnType<typeof createLogger>
 
     if (sub === "trust") {
       const name = rest[0];
-      if (!name) throw new Error("Usage: kern mcp trust <name>");
+      if (!name) throw new Error("Usage: abhikarta mcp trust <name>");
       await mgr.discoverAndConnect();
       const status = await mgr.trustServer(name);
       process.stdout.write(`Trusted "${name}": ${status.state} (${status.tools.length} tool(s))\n`);
@@ -736,7 +736,7 @@ async function runMcpCli(argv: string[], logger: ReturnType<typeof createLogger>
       return;
     }
 
-    throw new Error(`Unknown mcp subcommand: ${sub}. Run \`kern mcp --help\` for usage.`);
+    throw new Error(`Unknown mcp subcommand: ${sub}. Run \`abhikarta mcp --help\` for usage.`);
   } finally {
     await mgr.dispose();
   }
@@ -744,7 +744,7 @@ async function runMcpCli(argv: string[], logger: ReturnType<typeof createLogger>
 
 function printAgentsHelp(): void {
   process.stdout.write(
-    `kern agents — manage opt-in team specialists & remote A2A agents\n\nUsage:\n  kern agents list [--cwd DIR]\n  kern agents presets\n  kern agents format\n  kern agents init <name> [--preset <id>] [--format md|yaml|json] [--project|--user] [--cwd DIR]\n  kern agents add <name> [options]\n  kern agents add --preset <id> [name] [--project] [--model provider/id] [--cwd DIR]\n  kern agents remove <name> [--user|--project] [--cwd DIR]\n  kern agents enable <name> [--cwd DIR]\n  kern agents disable <name> [--cwd DIR]\n  kern agents trust <name> [--cwd DIR]\n\nAdd / Init Options:\n  --preset <id>                  Use built-in template (explorer, reviewer, coder, researcher)\n  --format md|yaml|json          File format when saving (default: md)\n  --project                      Save to .kern/agents/ in current workspace (auto-trusted)\n  --user                         Save to ~/.kern/agents/ (default)\n  --mode readonly|write          Specialist tool capability mode (default: readonly)\n  --isolation readonly|exclusive|worktree  Workspace isolation policy\n  --model <provider/id>          Pin specialist model (falls back to parent unless --strict-model)\n  --strict-model                 Fail instead of falling back to parent model\n  --tools <t1,t2,...>            Restrict built-in tools (or shorthand: readonly|coding|research)\n  --mcp <s1,s2,...>              Allowlist parent MCP server names to share with specialist\n  --a2a <url>                    Register a remote A2A agent endpoint URL\n  --header KEY=VAL               HTTP header for remote A2A calls (supports \${ENV_VAR})\n  --description TEXT             Routing summary visible to root orchestrator\n  --instruction TEXT             Specialist system instruction\n  --max-turns N                  Cap specialist turns per delegation\n  --max-cost N                   Cap specialist USD cost per delegation\n  --allow-delegation             Allow specialist to sub-delegate (depth <= 2)\n`,
+    `abhikarta agents — manage opt-in team specialists & remote A2A agents\n\nUsage:\n  abhikarta agents list [--cwd DIR]\n  abhikarta agents presets\n  abhikarta agents format\n  abhikarta agents init <name> [--preset <id>] [--format md|yaml|json] [--project|--user] [--cwd DIR]\n  abhikarta agents add <name> [options]\n  abhikarta agents add --preset <id> [name] [--project] [--model provider/id] [--cwd DIR]\n  abhikarta agents remove <name> [--user|--project] [--cwd DIR]\n  abhikarta agents enable <name> [--cwd DIR]\n  abhikarta agents disable <name> [--cwd DIR]\n  abhikarta agents trust <name> [--cwd DIR]\n\nAdd / Init Options:\n  --preset <id>                  Use built-in template (explorer, reviewer, coder, researcher)\n  --format md|yaml|json          File format when saving (default: md)\n  --project                      Save to .kern/agents/ in current workspace (auto-trusted)\n  --user                         Save to ~/.kern/agents/ (default)\n  --mode readonly|write          Specialist tool capability mode (default: readonly)\n  --isolation readonly|exclusive|worktree  Workspace isolation policy\n  --model <provider/id>          Pin specialist model (falls back to parent unless --strict-model)\n  --strict-model                 Fail instead of falling back to parent model\n  --tools <t1,t2,...>            Restrict built-in tools (or shorthand: readonly|coding|research)\n  --mcp <s1,s2,...>              Allowlist parent MCP server names to share with specialist\n  --a2a <url>                    Register a remote A2A agent endpoint URL\n  --header KEY=VAL               HTTP header for remote A2A calls (supports \${ENV_VAR})\n  --description TEXT             Routing summary visible to root orchestrator\n  --instruction TEXT             Specialist system instruction\n  --max-turns N                  Cap specialist turns per delegation\n  --max-cost N                   Cap specialist USD cost per delegation\n  --allow-delegation             Allow specialist to sub-delegate (depth <= 2)\n`,
   );
 }
 
@@ -790,7 +790,7 @@ async function runAgentsCli(argv: string[], logger: ReturnType<typeof createLogg
       if (agents.length === 0) {
         process.stdout.write(
           "No subagents or A2A agents configured (core loop runs solo with zero delegation overhead).\n" +
-            "Use `kern agents presets` or `kern agents add --preset explorer` to add opt-in specialists.\n",
+            "Use `abhikarta agents presets` or `abhikarta agents add --preset explorer` to add opt-in specialists.\n",
         );
         return;
       }
@@ -842,7 +842,7 @@ async function runAgentsCli(argv: string[], logger: ReturnType<typeof createLogg
           format = next;
         } else if (a === "--preset") {
           const next = rest[++i];
-          if (!next) throw new Error("--preset requires a preset id (see `kern agents presets`)");
+          if (!next) throw new Error("--preset requires a preset id (see `abhikarta agents presets`)");
           presetId = next;
         } else if (a === "--mode") {
           const next = rest[++i];
@@ -903,7 +903,7 @@ async function runAgentsCli(argv: string[], logger: ReturnType<typeof createLogg
       if (presetId) {
         const preset = findSubagentPreset(presetId);
         if (!preset) {
-          throw new Error(`Unknown subagent preset "${presetId}". Run \`kern agents presets\` to list available presets.`);
+          throw new Error(`Unknown subagent preset "${presetId}". Run \`abhikarta agents presets\` to list available presets.`);
         }
         entry = {
           ...preset.entry,
@@ -923,7 +923,7 @@ async function runAgentsCli(argv: string[], logger: ReturnType<typeof createLogg
       } else {
         const name = pos[0] ?? "";
         if (!name) {
-          throw new Error("Usage: kern agents add <name> [--a2a URL | --description TEXT] [--mode readonly|write]");
+          throw new Error("Usage: abhikarta agents add <name> [--a2a URL | --description TEXT] [--mode readonly|write]");
         }
         if (a2aUrl) {
           entry = {
@@ -957,7 +957,7 @@ async function runAgentsCli(argv: string[], logger: ReturnType<typeof createLogg
         `${status.name} (${status.type}, ${scope}): ${status.state}${status.sourcePath ? ` -> ${status.sourcePath}` : ""}\n`,
       );
       if (isInit && status.sourcePath) {
-        process.stdout.write(`Edit ${status.sourcePath} to customize prompt, tools, or model, then run \`kern agents list\` or \`/agents reload\`.\n`);
+        process.stdout.write(`Edit ${status.sourcePath} to customize prompt, tools, or model, then run \`abhikarta agents list\` or \`/agents reload\`.\n`);
       }
       if (status.warning) process.stderr.write(`[agents notice] ${status.warning}\n`);
       return;
@@ -965,7 +965,7 @@ async function runAgentsCli(argv: string[], logger: ReturnType<typeof createLogg
 
     if (sub === "enable" || sub === "disable") {
       const name = rest[0];
-      if (!name) throw new Error(`Usage: kern agents ${sub} <name>`);
+      if (!name) throw new Error(`Usage: abhikarta agents ${sub} <name>`);
       await mgr.discover();
       const status = await mgr.toggleSubagent(name, sub === "disable");
       process.stdout.write(`${status.name}: ${status.state}\n`);
@@ -981,7 +981,7 @@ async function runAgentsCli(argv: string[], logger: ReturnType<typeof createLogg
         else pos.push(a);
       }
       const name = pos[0];
-      if (!name) throw new Error("Usage: kern agents remove <name> [--user|--project]");
+      if (!name) throw new Error("Usage: abhikarta agents remove <name> [--user|--project]");
       await mgr.discover();
       const removed = await mgr.removeSubagent(name, { scope });
       process.stdout.write(removed ? `Removed subagent "${name}".\n` : `Subagent "${name}" was not configured.\n`);
@@ -990,14 +990,14 @@ async function runAgentsCli(argv: string[], logger: ReturnType<typeof createLogg
 
     if (sub === "trust") {
       const name = rest[0];
-      if (!name) throw new Error("Usage: kern agents trust <name>");
+      if (!name) throw new Error("Usage: abhikarta agents trust <name>");
       await mgr.discover();
       const status = await mgr.trustSubagent(name);
       process.stdout.write(`Trusted "${name}": ${status.state}\n`);
       return;
     }
 
-    throw new Error(`Unknown agents subcommand: ${sub}. Run \`kern agents --help\` for usage.`);
+    throw new Error(`Unknown agents subcommand: ${sub}. Run \`abhikarta agents --help\` for usage.`);
   } finally {
     await mgr.dispose();
   }
@@ -1563,8 +1563,17 @@ async function runRpcMode(
               loggedOut.push(p);
             }
           }
+          const activeModelInfo = session.modelInfo();
+          if (!isUnconfiguredModel(activeModelInfo) && (Boolean(params.all) || targets.includes(activeModelInfo.provider))) {
+            await session.setModel(createUnconfiguredModel());
+          }
           const remaining = await loadAuth();
-          result = { ok: true, loggedOut, loggedInProviders: Object.keys(remaining) };
+          result = {
+            ok: true,
+            loggedOut,
+            loggedInProviders: Object.keys(remaining),
+            model: session.modelInfo(),
+          };
           break;
         }
         case "approval_response": {

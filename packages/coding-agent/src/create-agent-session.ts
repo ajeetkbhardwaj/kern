@@ -28,7 +28,7 @@ import {
   type AuditLogger,
   type PolicyConfig,
 } from "@kern/tools";
-import { createLogger, type AskUserRequest, type Logger, type ModelAdapter, type ModelInfo, type AgentEventListener, type ToolResult, type ThinkingLevel, type ToolDefinition, type CostSnapshot } from "@kern/protocol";
+import { KernError, createLogger, type AskUserRequest, type Logger, type ModelAdapter, type ModelInfo, type AgentEventListener, type ToolResult, type ThinkingLevel, type ToolDefinition, type CostSnapshot } from "@kern/protocol";
 import { createWebSearchTool } from "@kern/search";
 import { ConnectManager, type LoadMcpConfigsOptions } from "@kern/connects";
 import { SubagentManager, type LoadSubagentsOptions } from "@kern/subagents";
@@ -55,7 +55,7 @@ export interface CreateAgentSessionOptions {
   loadResources?: boolean;
   /** Compact automatically at safe boundaries. Default true. */
   enableCompaction?: boolean;
-  /** Inject a real model adapter. Defaults to a no-op fake (final response). */
+  /** Inject a real model adapter. Defaults to an unconfigured fail-closed adapter requiring login. */
   model?: ModelAdapter;
   /** Ordered fallback adapters to use if the primary model fails on a turn. */
   fallbackModels?: ModelAdapter[];
@@ -266,7 +266,7 @@ async function buildSessionWithRuntime(
 
   const contextBuilder = new ContextBuilder({
     baseSystemPrompt:
-      "You are Kern, a minimal coding agent. Use tools when needed. When answering with web-search or web-fetch, verify primary pages when snippets are incomplete, cite factual claims inline as [n], and end with a References section listing each cited [n] title and full URL.",
+      "You are Abhikarta, a minimal coding agent. Use tools when needed. When answering with web-search or web-fetch, verify primary pages when snippets are incomplete, cite factual claims inline as [n], and end with a References section listing each cited [n] title and full URL.",
     toolRegistry: tools,
     logger,
   });
@@ -293,7 +293,7 @@ async function buildSessionWithRuntime(
   const resolvedThinkingLevel: ThinkingLevel =
     options._explicitThinkingLevel ?? persistedThinkingLevel ?? options._settingsThinkingLevel ?? options.thinkingLevel ?? "medium";
 
-  let activeModelAdapter = options.model ?? createFakeModel();
+  let activeModelAdapter = options.model ?? createUnconfiguredModel();
   const runtime = new AgentRuntime({
     model: activeModelAdapter,
     fallbackModels: options.fallbackModels,
@@ -457,7 +457,7 @@ async function buildSessionWithRuntime(
     listSessions: async () => manager.listSessions(20),
     usageSummary: () => runtime.budgetUsage(),
     exportMarkdown: () => {
-      const lines: string[] = [`# Kern Session ${manager.sessionId ?? ""}`.trim()];
+      const lines: string[] = [`# Abhikarta Session ${manager.sessionId ?? ""}`.trim()];
       if (manager.sessionName) lines.push(`Name: ${manager.sessionName}`);
       lines.push("");
       for (const entry of manager.getActivePath()) {
@@ -483,11 +483,25 @@ async function buildSessionWithRuntime(
   return { session, manager };
 }
 
-function createFakeModel(): ModelAdapter {
+export const UNCONFIGURED_MODEL_PROVIDER = "unconfigured" as const;
+
+export function isUnconfiguredModel(info: Pick<ModelInfo, "provider">): boolean {
+  return info.provider === UNCONFIGURED_MODEL_PROVIDER;
+}
+
+export function createUnconfiguredModel(): ModelAdapter {
   return {
-    info: { provider: "fake", modelId: "fake-v1", contextWindow: 100000, maxOutputTokens: 4000 },
+    info: {
+      provider: UNCONFIGURED_MODEL_PROVIDER,
+      modelId: "not-logged-in",
+      contextWindow: 128_000,
+      maxOutputTokens: 4_000,
+    },
     async *stream() {
-      yield { type: "finished", reason: "stop" };
+      throw KernError.model(
+        "auth",
+        "No model configured. Log in with your own provider credentials via /login, `abhikarta login`, or the Login button.",
+      );
     },
   };
 }

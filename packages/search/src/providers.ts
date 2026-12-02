@@ -404,7 +404,7 @@ export async function searchWithDuckDuckGo(input: ProviderSearchInput): Promise<
       const res = await input.fetchImpl(url.toString(), {
         method: "GET",
         headers: {
-          "user-agent": "kern-coding-agent/1.0",
+          "user-agent": "abhikarta-coding-agent/1.0",
           accept: "text/html,application/xhtml+xml,application/json;q=0.8",
         },
         signal: input.signal,
@@ -424,7 +424,7 @@ export async function searchWithDuckDuckGo(input: ProviderSearchInput): Promise<
       iaUrl.searchParams.set("skip_disambig", "1");
       const iaRes = await input.fetchImpl(iaUrl.toString(), {
         method: "GET",
-        headers: { accept: "application/json", "user-agent": "kern-coding-agent/1.0" },
+        headers: { accept: "application/json", "user-agent": "abhikarta-coding-agent/1.0" },
         signal: input.signal,
       });
       if (!iaRes.ok) return [];

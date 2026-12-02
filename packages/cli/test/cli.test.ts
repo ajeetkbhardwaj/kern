@@ -17,11 +17,11 @@ const runTsxCli = (args: string[], opts?: { env?: NodeJS.ProcessEnv }) =>
 describe("CLI v1.0 flags and modes", () => {
   it("prints version with --version (both tsx source and compiled dist binary)", async () => {
     const { stdout } = await runTsxCli(["--version"]);
-    expect(stdout.trim()).toBe("kern v1.0.0");
+    expect(stdout.trim()).toBe("abhikarta v1.0.0");
 
     if (existsSync(CLI_DIST)) {
       const distRes = await execFileAsync(process.execPath, [CLI_DIST, "--version"]);
-      expect(distRes.stdout.trim()).toBe("kern v1.0.0");
+      expect(distRes.stdout.trim()).toBe("abhikarta v1.0.0");
     }
   }, 15_000);
 
@@ -32,9 +32,10 @@ describe("CLI v1.0 flags and modes", () => {
     expect(stdout).toContain("--max-tool-calls-per-turn");
     expect(stdout).toContain("--max-total-tool-calls");
     expect(stdout).toContain("--no-mcp");
-    expect(stdout).toContain("kern login");
-    expect(stdout).toContain("kern logout");
-    expect(stdout).toContain("kern mcp");
+    expect(stdout).toContain("abhikarta login");
+    expect(stdout).toContain("abhikarta logout");
+    expect(stdout).toContain("abhikarta mcp");
+    expect(stdout).toContain("abhikarta agents");
     expect(stdout).toContain("--json");
     expect(stdout).toContain("--version");
   }, 15_000);
@@ -87,17 +88,73 @@ describe("CLI v1.0 flags and modes", () => {
     expect(stdout).toContain("playwright");
   }, 15_000);
 
-  it("emits NDJSON agent events with --print --json", async () => {
-    const { stdout } = await runTsxCli(["--print", "--json", "--no-resources", "--no-compaction", "hello"]);
-    const lines = stdout
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map((l) => JSON.parse(l) as { type: string });
-    const types = lines.map((l) => l.type);
-    expect(types).toContain("agent_start");
-    expect(types).toContain("agent_end");
-    expect(types).toContain("agent_settled");
+  it("emits NDJSON agent events with --print --json against a configured model and fails closed without credentials", async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "kern-cli-json-"));
+    const srv = createServer((req, res) => {
+      if (req.url?.endsWith("/chat/completions") && req.method === "POST") {
+        req.resume();
+        req.on("end", () => {
+          res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+          res.write(`data: ${JSON.stringify({ id: "c1", choices: [{ index: 0, delta: { content: "hi there" }, finish_reason: "stop" }] })}\n\n`);
+          res.write("data: [DONE]\n\n");
+          res.end();
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as { port: number }).port;
+    try {
+      const { stdout } = await runTsxCli(
+        [
+          "--print",
+          "--json",
+          "--no-resources",
+          "--no-compaction",
+          "--no-mcp",
+          "--no-agents",
+          "--base-url",
+          `http://127.0.0.1:${port}/v1`,
+          "--model",
+          "mock-json",
+          "--api-key",
+          "sk-mock",
+          "hello",
+        ],
+        { env: { ...process.env, HOME: fakeHome } },
+      );
+      const lines = stdout
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { type: string });
+      const types = lines.map((l) => l.type);
+      expect(types).toContain("agent_start");
+      expect(types).toContain("agent_end");
+      expect(types).toContain("agent_settled");
+
+      // Without credentials/model configured, --print --json must fail closed with E_MODEL_AUTH (never a fake model).
+      const unauth = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolvePromise) => {
+        const child = spawn(
+          TSX_BIN,
+          ["--conditions=development", CLI_ENTRY, "--print", "--json", "--no-resources", "--no-compaction", "--no-mcp", "--no-agents", "hello"],
+          { env: { ...process.env, HOME: fakeHome }, stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let out = "";
+        let err = "";
+        child.stdout.on("data", (d) => (out += d.toString()));
+        child.stderr.on("data", (d) => (err += d.toString()));
+        child.on("close", (code) => resolvePromise({ code, stdout: out, stderr: err }));
+      });
+      expect(unauth.code).toBe(1);
+      expect(unauth.stdout).toContain("E_MODEL_AUTH");
+      expect(unauth.stdout + unauth.stderr).not.toContain("fake-v1");
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
   }, 15_000);
 
   it("validates custom models.json files including fallbackModels with --validate-config", async () => {

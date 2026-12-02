@@ -4,11 +4,12 @@
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
-  "description": "Kern — a minimal, from-first-principles terminal coding agent kernel",
+  "description": "Abhikarta — a minimal, from-first-principles terminal coding agent kernel",
   "engines": {
     "node": ">=20"
   },
   "bin": {
+    "abhikarta": "./packages/cli/dist/main.js",
     "kern": "./packages/cli/dist/main.js"
   },
   "scripts": {
@@ -20,6 +21,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "abhikarta": "tsx --conditions=development packages/cli/src/main.ts",
     "kern": "tsx --conditions=development packages/cli/src/main.ts"
   },
   "devDependencies": {

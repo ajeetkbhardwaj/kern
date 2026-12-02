@@ -13,6 +13,8 @@ import { spawn } from "node:child_process";
 import type { AgentEvent, AskUserRequest, Logger, ModelAdapter, ThinkingLevel } from "@kern/protocol";
 import { nullLogger } from "@kern/protocol";
 import {
+  createUnconfiguredModel,
+  isUnconfiguredModel,
   ResourceLoader,
   resolveSkillInvocation,
   SUBAGENT_FORMAT_GUIDE,
@@ -719,7 +721,7 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
           collapsible: true,
           lines: [
             `${theme.muted("Model")}`,
-            `  ${m.provider}/${m.modelId}`,
+            `  ${isUnconfiguredModel(m) ? "not logged in (run /login)" : `${m.provider}/${m.modelId}`}`,
             `${theme.muted("Think")} ${session.thinkingMode()}`,
             `${theme.muted("ID")} ${sessionId}`,
             `${theme.muted("Name")} ${sessionName}`,
@@ -816,15 +818,19 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
 
   const printHeader = () => {
     const m = session.modelInfo();
+    const modelLabel = isUnconfiguredModel(m) ? "not logged in" : `${m.provider}/${m.modelId}`;
     const name = session.sessionName() ? `  ·  ${session.sessionName()}` : "";
     transcript.addChild(new Spacer(1));
     transcript.addChild(
       new Text(
-        `${theme.bold("kern v1.0.0")}  ${theme.muted(`${m.provider}/${m.modelId}${name} · ${modeLabel()} · think:${session.thinkingMode()} · ${cwd}`)}`,
+        `${theme.bold("abhikarta v1.0.0")}  ${theme.muted(`${modelLabel}${name} · ${modeLabel()} · think:${session.thinkingMode()} · ${cwd}`)}`,
         0,
         0,
       ),
     );
+    if (isUnconfiguredModel(m)) {
+      info("No model configured — run /login to sign in with your own provider credentials.");
+    }
     info("Type a task, /help for commands, or Ctrl+P for palette.");
     info(TUI_HINTS);
     info(QUICK_HELP);
@@ -976,7 +982,7 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
     const think = session.thinkingMode();
     const scrollBadge = tui.isFollowingOutput ? [] : [theme.warn("↑ scrolled")];
     statusBar.setSegments([
-      `${m.provider}/${m.modelId}${sessionName}`,
+      `${isUnconfiguredModel(m) ? theme.warn("not logged in (/login)") : `${m.provider}/${m.modelId}`}${sessionName}`,
       modeLabel(),
       `think: ${think}`,
       `safety: ${safetyMode}`,
@@ -2018,7 +2024,8 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
     }
     ok(`Logged out of ${targets.join(", ")} (removed from ~/.kern/auth.json).`);
     if (targets.includes(activeProvider)) {
-      toast(`Active provider "${activeProvider}" credentials cleared — use /login ${activeProvider} or /model to switch.`);
+      await session.setModel(createUnconfiguredModel());
+      toast(`Active provider "${activeProvider}" credentials cleared — use /login or /model to connect.`);
     }
     options.modelsFile = await loadModelsFile(cwd).catch(() => options.modelsFile);
     printStatus();
@@ -2297,7 +2304,7 @@ export async function runInteractive(options: InteractiveOptions): Promise<void>
     say(`  ${theme.muted("think")}  ${session.thinkingMode()}`);
     say(`  ${theme.muted("cwd")}    ${cwd}`);
     say(`  ${theme.muted("path")}   ${String(path)}`);
-    info("Tip: resume later with `kern --session <id|path>` (or `--resume` for most recent).");
+    info("Tip: resume later with `abhikarta --session <id|path>` (or `--resume` for most recent).");
   };
 
   const runSessionCommand = async (arg: string): Promise<void> => {

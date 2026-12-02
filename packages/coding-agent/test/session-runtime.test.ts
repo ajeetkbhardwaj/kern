@@ -757,4 +757,40 @@ describe("Phase 5 session runtime + settings", () => {
       rmSync(root, { recursive: true, force: true });
     }
   }, 15_000);
+
+  it("defaults to an unconfigured fail-closed model instead of fake/fake-v1 until a real model is set", async () => {
+    const root = mkdtempSync(join(tmpdir(), "kern-unconfigured-"));
+    try {
+      const { session } = await createAgentSession({
+        cwd: root,
+        storageRoot: join(root, "sessions"),
+        loadResources: false,
+        enableCompaction: false,
+        enableConnects: false,
+        enableSubagents: false,
+      });
+
+      const info = session.modelInfo();
+      expect(info.provider).toBe("unconfigured");
+      expect(info.provider).not.toBe("fake");
+      expect(info.modelId).toBe("not-logged-in");
+
+      await expect(session.prompt("hello")).rejects.toMatchObject({
+        code: "E_MODEL_AUTH",
+      });
+
+      await session.setModel({
+        info: { provider: "custom", modelId: "real-1", contextWindow: 32_000, maxOutputTokens: 1000 },
+        async *stream() {
+          yield { type: "text_delta", delta: "authenticated" };
+          yield { type: "finished", reason: "stop" };
+        },
+      });
+      expect(session.modelInfo()).toMatchObject({ provider: "custom", modelId: "real-1" });
+      await session.prompt("hello again");
+      session.dispose();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

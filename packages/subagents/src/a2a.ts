@@ -151,7 +151,7 @@ async function postA2ARpc(
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
-        id: `kern-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+        id: `abhikarta-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
         method,
         params,
       }),

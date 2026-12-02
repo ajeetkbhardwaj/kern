@@ -23,7 +23,7 @@ export function migrateSessionEntries(entries: SessionEntry[]): MigrationResult 
   if (fromVersion > SESSION_ENTRY_VERSION) {
     throw new KernError(
       "E_SESSION_MIGRATION",
-      `Unsupported session version ${fromVersion} (current supported version: ${SESSION_ENTRY_VERSION}). Upgrade Kern to read this session.`,
+      `Unsupported session version ${fromVersion} (current supported version: ${SESSION_ENTRY_VERSION}). Upgrade Abhikarta to read this session.`,
       { details: { fromVersion, currentVersion: SESSION_ENTRY_VERSION } },
     );
   }

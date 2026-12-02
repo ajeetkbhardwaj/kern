@@ -234,7 +234,7 @@ export class AgentRuntime {
     try {
       if (this.hookExecutor) {
         const ctx = this.hookContext();
-        const beforeRun = await this.hookExecutor.run("before_agent_run", ctx, { agentId: "kern", sessionId });
+        const beforeRun = await this.hookExecutor.run("before_agent_run", ctx, { agentId: "abhikarta", sessionId });
         if (!beforeRun.proceed) {
           throw new KernError("E_TOOL_DENIED", "Agent run blocked by before_agent_run hook");
         }
@@ -341,7 +341,7 @@ export class AgentRuntime {
           await this.ensureCompactIfNeeded("after_agent_end", signal);
           if (this.hookExecutor) {
             await this.hookExecutor.runNotify("after_agent_complete", this.hookContext(), {
-              agentId: "kern",
+              agentId: "abhikarta",
               sessionId,
               success: true,
             });
@@ -389,7 +389,7 @@ export class AgentRuntime {
         this.events.emit({ type: "agent_end", reason: "aborted" });
         if (this.hookExecutor) {
           await this.hookExecutor.runNotify("after_agent_complete", this.hookContext(), {
-            agentId: "kern",
+            agentId: "abhikarta",
             sessionId,
             success: false,
           });
@@ -405,7 +405,7 @@ export class AgentRuntime {
           context: "runUserTurn",
         });
         await this.hookExecutor.runNotify("after_agent_complete", this.hookContext(), {
-          agentId: "kern",
+          agentId: "abhikarta",
           sessionId,
           success: false,
         });
@@ -487,6 +487,7 @@ export class AgentRuntime {
 
   private async ensureCompactIfNeeded(phase: CompactionPhase, signal?: AbortSignal): Promise<void> {
     if (!this.compactor) return;
+    if (this.model.info.provider === "unconfigured") return;
     if (!this.sessions.getActiveMessages().length) return; // nothing yet — stay silent
     const snapshot = await this.contextBuilder.build(this.sessions);
     const decision = this.compactor.evaluate(snapshot, this.model.info.contextWindow);

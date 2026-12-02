@@ -222,7 +222,7 @@ export function createWebFetchTool(): ToolDefinition<WebFetchArgs> {
             redirect: "manual",
             signal: ctrl.signal,
             headers: {
-              "user-agent": "kern-coding-agent/1.0",
+              "user-agent": "abhikarta-coding-agent/1.0",
               accept: "text/markdown, text/plain, application/json, text/html;q=0.9, */*;q=0.5",
             },
           });
